@@ -36,7 +36,7 @@ public sealed class PackageSoundLoader : ResourceLoader<UnrealEngine2Mount>
 
 	protected override async Task<object> LoadAsync()
 	{
-		var (pkg, exp, wav) = await Task.Run( () =>
+		var (pkg, exp, wav) = await GameTask.RunInThreadAsync( () =>
 		{
 			var p = Host.LoadPackageByPath( _packageRelPath, _packageName );
 			var e = p.FindExport( _exportPath, classPredicate: UnrealEngine2Mount.IsSoundExportClass );
@@ -189,7 +189,7 @@ public sealed class OggSoundLoader( string relPath ) : ResourceLoader<UnrealEngi
 
 	protected override async Task<object> LoadAsync()
 	{
-		var data = await Task.Run( () => Host.ReadFileBytes( relPath ) );
+		var data = await GameTask.RunInThreadAsync( () => Host.ReadFileBytes( relPath ) );
 		await GameTask.MainThread();
 		if ( !Host.IsMounted || !ReferenceEquals( Host.GetByPath( Path ), this ) || data == null || data.Length == 0 )
 			return null;

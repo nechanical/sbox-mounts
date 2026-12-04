@@ -57,7 +57,7 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 
 	protected override async Task<object> LoadAsync()
 	{
-		var (pkg, exp, skm, pinnedAnims) = await Task.Run( () =>
+		var (pkg, exp, skm, pinnedAnims) = await GameTask.RunInThreadAsync( () =>
 		{
 			var p = Host.LoadPackageByPath( packageRelPath, packageName );
 			var e = p.FindExport( exportPath, expectedClass: "SkeletalMesh" );
@@ -89,7 +89,7 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 		if ( !Host.IsMounted || !ReferenceEquals( Host.GetByPath( Path ), this ) || exp == null || skm == null ) return Model.Error;
 
 		var model = BuildModel( Host, pkg, exp, Path, preloaded: skm ) ?? Model.Error;
-		GC.KeepAlive( pinnedAnims );
+		pinnedAnims?.Clear();
 		return model;
 	}
 

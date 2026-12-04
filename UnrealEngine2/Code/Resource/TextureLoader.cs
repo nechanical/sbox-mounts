@@ -22,7 +22,7 @@ public sealed class TextureLoader( string packageRelPath, string packageName, st
 
 	protected override async Task<object> LoadAsync()
 	{
-		var (pkg, exp, prepared) = await Task.Run( () =>
+		var (pkg, exp, prepared) = await GameTask.RunInThreadAsync( () =>
 		{
 			var p = Host.LoadPackageByPath( packageRelPath, packageName );
 			var e = p.FindExport( exportPath, classPredicate: UnrealEngine2Mount.IsTextureClass );

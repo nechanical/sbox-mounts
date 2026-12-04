@@ -54,7 +54,7 @@ public sealed class StaticMeshLoader( string packageRelPath, string packageName,
 
 	protected override async Task<object> LoadAsync()
 	{
-		var (pkg, exp, parsed) = await Task.Run( () =>
+		var (pkg, exp, parsed) = await GameTask.RunInThreadAsync( () =>
 		{
 			var p = Host.LoadPackageByPath( packageRelPath, packageName );
 			var e = p.FindExport( exportPath, expectedClass: "StaticMesh" );
