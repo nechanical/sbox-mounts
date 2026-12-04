@@ -8,12 +8,13 @@ public sealed partial class MapLoader
 
 	void BuildStaticMeshes( UnrealPackage pkg, List<UnrealStaticMeshPlacement> placements, UnrealSkyZone sky,
 		bool onlySkyZone, GameObject parent, List<ProjectorMesh> projectorReceivers = null,
-		HashSet<string> ambientSoundOwners = null, List<BakedLightSample> probeSamples = null )
+		HashSet<string> ambientSoundOwners = null, List<BakedLightSample> probeSamples = null,
+		Dictionary<(string, int), UnrealStaticMeshData> parsedStaticMeshes = null )
 	{
 		var modelCache = new Dictionary<string, Model>( StringComparer.OrdinalIgnoreCase );
 		var collisionModelCache = new Dictionary<(UnrealObjectRef, bool), Model>();
 		var lineModels = new Dictionary<(UnrealObjectRef, bool), Model>();
-		var parsedStaticMeshes = new Dictionary<(string, int), UnrealStaticMeshData>();
+		parsedStaticMeshes ??= new Dictionary<(string, int), UnrealStaticMeshData>();
 		var bakedCells = new Dictionary<(int X, int Y), Dictionary<string, StaticMeshBatch>>();
 		var warnedMeshes = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
 		int localModelIndex = 0;
@@ -126,7 +127,16 @@ public sealed partial class MapLoader
 				}
 				else
 				{
-					bool individualBaked = hasBakedColors && !didBatchVisual;
+					UnrealPackage resolvedStaticPkg = null;
+					UnrealExport resolvedStaticExp = null;
+					UnrealStaticMeshData resolvedStaticData = null;
+					bool individualBaked = false;
+					if ( hasBakedColors && !didBatchVisual
+						&& Host.TryResolveObject( pkg, sm.MeshRef, ".usx", out resolvedStaticPkg, out resolvedStaticExp, expectedClass: "StaticMesh" ) )
+					{
+						resolvedStaticData = ReadStaticMeshCached( resolvedStaticPkg, resolvedStaticExp );
+						individualBaked = resolvedStaticData != null && resolvedStaticData.Vertices.Length == sm.VertexColors.Length;
+					}
 					var lighting = new MaterialOverrides( Unlit: sm.Unlit, AmbientGlow: sm.AmbientGlow / 255f, VertexLighting: individualBaked );
 					bool hasLightingOverride = sm.Unlit || sm.AmbientGlow > 0 || individualBaked;
 
@@ -136,17 +146,17 @@ public sealed partial class MapLoader
 
 					string cacheKey = individualBaked
 						? $"__baked__|{sm.Name}|{localModelIndex}"
-						: $"{sm.MeshRef.PackageName}.{sm.MeshRef.ObjectPath}|{overrideKey}|{(needsFlippedCollision ? 1 : 0)}|{(sm.Unlit ? 1 : 0)}|{sm.AmbientGlow}";
+						: $"{(skeletal ? "sk" : "sm")}|{sm.MeshRef.PackageName}.{sm.MeshRef.ObjectPath}|{overrideKey}|{(needsFlippedCollision ? 1 : 0)}|{(sm.Unlit ? 1 : 0)}|{sm.AmbientGlow}";
 
 					if ( !modelCache.TryGetValue( cacheKey, out model ) )
 					{
 						if ( skeletal )
 						{
-							if ( !hasOverrides && Host.TryGetSkeletalMeshMountPath( sm.MeshRef, out var path ) )
+							if ( !hasOverrides && !hasLightingOverride && Host.TryGetSkeletalMeshMountPath( sm.MeshRef, out var path ) )
 								model = Model.Load( path );
 							else if ( Host.TryResolveObject( pkg, sm.MeshRef, ".ukx", out var owner, out var export, expectedClass: "SkeletalMesh" ) )
 							{
-								model = SkeletalMeshLoader.BuildModel( Host, owner, export, $"{ModelPrefix}/sk/{localModelIndex++}", sm.SkinOverrides, pkg );
+								model = SkeletalMeshLoader.BuildModel( Host, owner, export, $"{ModelPrefix}/sk/{localModelIndex++}", sm.SkinOverrides, pkg, overrides: lighting );
 								if ( model != null ) _generatedModels.Add( model );
 							}
 						}
@@ -155,19 +165,22 @@ public sealed partial class MapLoader
 						{
 							model = Model.Load( mountPath );
 						}
-						else if ( Host.TryResolveObject( pkg, sm.MeshRef, ".usx", out var meshPkg, out var meshExp, expectedClass: "StaticMesh" ) )
+						else if ( resolvedStaticExp != null
+							|| Host.TryResolveObject( pkg, sm.MeshRef, ".usx", out resolvedStaticPkg, out resolvedStaticExp, expectedClass: "StaticMesh" ) )
 						{
+							resolvedStaticData ??= ReadStaticMeshCached( resolvedStaticPkg, resolvedStaticExp );
 							string localName = $"{ModelPrefix}/sm/{localModelIndex++}";
 							model = StaticMeshLoader.BuildModel(
 								Host,
-								meshPkg,
-								meshExp,
+								resolvedStaticPkg,
+								resolvedStaticExp,
 								localName,
 								hasOverrides ? sm.SkinOverrides : null,
 								skinOwnerPkg: pkg,
 								flipWindingForNegativeScale: needsFlippedCollision,
 								overrides: lighting,
-								instanceColors: individualBaked ? sm.VertexColors : null );
+								instanceColors: individualBaked ? sm.VertexColors : null,
+								preloaded: resolvedStaticData );
 
 							if ( model != null )
 								_generatedModels.Add( model );
@@ -524,6 +537,10 @@ public sealed partial class MapLoader
 		mover.StartSealed = p.GetBool( "bStartSealed" );
 		mover.MoveTime = p.GetFloat( "MoveTime", 1f );
 		mover.StayOpenTime = p.GetFloat( "StayOpenTime", weldDoor ? 5f : 4f );
+		mover.InitialState = p.GetString( "InitialState", "" );
+		mover.OscillatingLoop = p.GetBool( "bOscillatingLoop" );
+		mover.UseShortestRotation = p.GetBool( "bUseShortestRotation" );
+		mover.ElevatorMoveSpeed = p.GetFloat( "ElevatorMoveSpeed" );
 		mover.SurfaceType = p.GetInt( "SurfaceType" );
 		mover.OpeningSound = SoundPath( "OpeningSound" );
 		mover.ClosingSound = SoundPath( "ClosingSound" );
@@ -536,9 +553,19 @@ public sealed partial class MapLoader
 		mover.InitialKey = Math.Clamp( p.GetInt( "KeyNum" ), 0, slots - 1 );
 		int lastKey = Math.Max( mover.InitialKey, mover.NumKeys - 1 );
 		foreach ( var prop in p )
+		{
 			if ( prop.ArrayIndex < slots && (prop.Name.Equals( "KeyPos", StringComparison.OrdinalIgnoreCase )
 				|| prop.Name.Equals( "KeyRot", StringComparison.OrdinalIgnoreCase )) )
 				lastKey = Math.Max( lastKey, prop.ArrayIndex );
+			else if ( prop.ArrayIndex < 8 && prop.Name.Equals( "ElevatorFloorTags", StringComparison.OrdinalIgnoreCase )
+				&& !string.IsNullOrEmpty( prop.StringValue ) && !prop.StringValue.Equals( "None", StringComparison.OrdinalIgnoreCase ) )
+			{
+				while ( mover.ElevatorFloorTags.Count <= prop.ArrayIndex )
+					mover.ElevatorFloorTags.Add( "" );
+				mover.ElevatorFloorTags[prop.ArrayIndex] = prop.StringValue;
+				lastKey = Math.Max( lastKey, prop.ArrayIndex );
+			}
+		}
 		for ( int i = 0; i <= lastKey; i++ )
 		{
 			mover.KeyPositions.Add( i == 0 ? Vector3.Zero : UnrealMath.ToPosition( p.Find( "KeyPos", i )?.Vec3Value ?? default ) );

@@ -340,9 +340,11 @@ public sealed partial class MapLoader
 					foreach ( var bm in lm.Bitmaps )
 					{
 						if ( x < bm.MinX || x > bm.MaxX || y < bm.MinY || y > bm.MaxY ) continue;
-						int byteIdx = y * bm.Stride + (x >> 3);
+						int bx = x - bm.MinX;
+						int by = y - bm.MinY;
+						int byteIdx = by * bm.Stride + (bx >> 3);
 						if ( byteIdx < 0 || byteIdx >= bm.Bits.Length ) continue;
-						if ( (bm.Bits[byteIdx] & (1 << (x & 7))) == 0 ) continue;
+						if ( (bm.Bits[byteIdx] & (1 << (bx & 7))) == 0 ) continue;
 						if ( !lightsByRef.TryGetValue( bm.LightActorRef, out var light ) ) continue;
 						if ( light.Brightness <= 0f ) continue;
 
@@ -669,6 +671,7 @@ public sealed partial class MapLoader
 		Name = zone.Name,
 		Index = index,
 		Enabled = zone.HasDistanceFog && zone.FogEnd > zone.FogStart,
+		ClearToFogColor = zone.ClearToFogColor,
 		Color = new Color32( zone.FogColor.R, zone.FogColor.G, zone.FogColor.B ).ToColor( true ),
 		Range = new Vector2( zone.FogStart, zone.FogEnd ) * UnrealMath.UnitScale
 	};
@@ -696,7 +699,7 @@ public sealed partial class MapLoader
 	void BuildFog( UnrealBspModel bsp, List<UnrealZoneFog> zones )
 	{
 		var settings = BuildZoneLookup( bsp, zones ).ToDictionary( entry => entry.Key, entry => FogSettings( entry.Value, entry.Key ) );
-		if ( !settings.Values.Any( s => s.Enabled ) ) return;
+		if ( !settings.Values.Any( s => s.Enabled || s.ClearToFogColor ) ) return;
 
 		// Only leaf zones can be returned by the controller. Missing entries inherit zone zero.
 		var fallback = settings.GetValueOrDefault( (byte)0 ) ?? new UeFogZone();
@@ -712,17 +715,18 @@ public sealed partial class MapLoader
 		if ( leaves.Count == 0 ) leaves.Add( 0 );
 		var leafSettings = leaves.Select( zone => settings.GetValueOrDefault( zone ) ?? fallback ).ToArray();
 		var first = leafSettings[0];
-		bool uniform = leafSettings.All( s => s.Enabled == first.Enabled && s.Color == first.Color && s.Range == first.Range );
-		if ( uniform && !first.Enabled ) return;
+		bool uniform = leafSettings.All( s => s.Enabled == first.Enabled && s.ClearToFogColor == first.ClearToFogColor
+			&& s.Color == first.Color && s.Range == first.Range );
+		if ( uniform && !first.Enabled && !first.ClearToFogColor ) return;
 
 		var go = new GameObject( true, "DistanceFog" ) { IsStatic = true };
 		var fog = CreateFogComponent( go, uniform ? first : fallback, enabled: true );
-		if ( uniform ) return;
+		if ( uniform && !first.ClearToFogColor ) return;
 
 		var controller = go.AddComponent<UeZoneFogController>( false );
 		controller.Fog = fog;
 		controller.Zones = settings.Values.ToList();
-		controller.Nodes = PruneFogBspNodes( bsp.Nodes );
+		controller.Nodes = uniform ? new List<UeFogBspNode>() : PruneFogBspNodes( bsp.Nodes );
 		controller.Enabled = true;
 	}
 

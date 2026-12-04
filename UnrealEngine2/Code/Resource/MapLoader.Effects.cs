@@ -164,7 +164,18 @@ public sealed partial class MapLoader
 					} ).ToList(),
 					BeamNoisePoints = sub.BeamNoisePoints,
 					BeamNoiseMin = UnrealMath.ToPosition( sub.BeamNoiseMin ),
-					BeamNoiseMax = UnrealMath.ToPosition( sub.BeamNoiseMax )
+					BeamNoiseMax = UnrealMath.ToPosition( sub.BeamNoiseMax ),
+					UseDirectionAs = sub.UseDirectionAs,
+					ProjectionNormal = UnrealMath.ToDirection( sub.ProjectionNormal ),
+					UseCollision = sub.UseCollision,
+					UseMaxCollisions = sub.UseMaxCollisions,
+					MaxCollisionsMin = sub.MaxCollisionsMin,
+					MaxCollisionsMax = sub.MaxCollisionsMax,
+					DampingFactorMin = UnrealMath.ToScale( sub.DampingFactorMin ),
+					DampingFactorMax = UnrealMath.ToScale( sub.DampingFactorMax ),
+					DampRotation = sub.DampRotation,
+					RotationDampingFactorMin = UnrealMath.ToScale( sub.RotationDampingFactorMin ),
+					RotationDampingFactorMax = UnrealMath.ToScale( sub.RotationDampingFactorMax )
 				} );
 			}
 			comp.SubEmitters = subs;
@@ -189,66 +200,73 @@ public sealed partial class MapLoader
 		var loopEvents = new Dictionary<(UnrealObjectRef, byte, byte, float, bool), List<UeAmbientSoundSample>>();
 		foreach ( var amb in sounds )
 		{
-			if ( amb.SoundVolume == 0 || IsInSkyZone( sky, amb.RegionZoneRef, amb.RegionZoneNumber ) ) continue;
-			var position = UnrealMath.ToPosition( amb.Location );
-			owners.TryGetValue( amb.Name, out var go );
-			GameObject Owner() => go ??= new GameObject( true, amb.Name ) { IsStatic = true, WorldPosition = position };
-
-			SoundEvent MakeEvent( List<SoundFile> samples )
+			try
 			{
-				float distance = Math.Clamp( amb.SoundRadius * 25f * UnrealMath.UnitScale, 128f, 4096f );
-				return new SoundEvent
-				{
-					Sounds = samples,
-					Volume = amb.SoundVolume / 255f,
-					Pitch = Math.Clamp( amb.SoundPitch / 64f, 0.25f, 4f ),
-					DistanceAttenuation = true,
-					MinDistance = amb.FullVolume ? distance * 0.5f : 0f,
-					Distance = distance,
-					OcclusionEnabled = false,
-					ReverbEnabled = false,
-					EmbeddedResource = new Sandbox.Resources.EmbeddedResource { ResourceCompiler = "embed" }
-				};
-			}
+				if ( amb.SoundVolume == 0 || IsInSkyZone( sky, amb.RegionZoneRef, amb.RegionZoneNumber ) ) continue;
+				var position = UnrealMath.ToPosition( amb.Location );
+				owners.TryGetValue( amb.Name, out var go );
+				GameObject Owner() => go ??= new GameObject( true, amb.Name ) { IsStatic = true, WorldPosition = position };
 
-			if ( !amb.SoundRef.IsNull )
-			{
-				var key = (amb.SoundRef, amb.SoundVolume, amb.SoundPitch, amb.SoundRadius, amb.FullVolume);
-				if ( !loopEvents.TryGetValue( key, out var choices ) )
+				SoundEvent MakeEvent( List<SoundFile> samples )
 				{
-					choices = Host.GetLoopingSoundChoices( pkg, amb.SoundRef )
-						.Select( item => new UeAmbientSoundSample { Sample = MakeEvent( [item.Sample] ), Weight = item.Weight } ).ToList();
-					loopEvents[key] = choices;
+					float distance = Math.Clamp( amb.SoundRadius * 25f * UnrealMath.UnitScale, 128f, 4096f );
+					return new SoundEvent
+					{
+						Sounds = samples,
+						Volume = amb.SoundVolume / 255f,
+						Pitch = Math.Clamp( amb.SoundPitch / 64f, 0.25f, 4f ),
+						DistanceAttenuation = true,
+						MinDistance = amb.FullVolume ? distance * 0.5f : 0f,
+						Distance = distance,
+						OcclusionEnabled = false,
+						ReverbEnabled = false,
+						EmbeddedResource = new Sandbox.Resources.EmbeddedResource { ResourceCompiler = "embed" }
+					};
 				}
-				if ( choices.Count > 0 )
+
+				if ( !amb.SoundRef.IsNull )
 				{
+					var key = (amb.SoundRef, amb.SoundVolume, amb.SoundPitch, amb.SoundRadius, amb.FullVolume);
+					if ( !loopEvents.TryGetValue( key, out var choices ) )
+					{
+						choices = Host.GetLoopingSoundChoices( pkg, amb.SoundRef )
+							.Select( item => new UeAmbientSoundSample { Sample = MakeEvent( [item.Sample] ), Weight = item.Weight } ).ToList();
+						loopEvents[key] = choices;
+					}
+					if ( choices.Count > 0 )
+					{
+						var owner = Owner();
+						var continuous = owner.AddComponent<UeLoopingAmbientSound>( false );
+						continuous.Samples = choices;
+						continuous.LocalOffset = owner.WorldTransform.PointToLocal( position );
+						continuous.Enabled = true;
+					}
+				}
+				foreach ( var emitter in amb.Emitters )
+				{
+					var key = (emitter.Sound, amb.SoundVolume, amb.SoundPitch, amb.SoundRadius, amb.FullVolume);
+					if ( !timedEvents.TryGetValue( key, out var sound ) )
+					{
+						// Keep timed SoundGroup playback using the event's per-play sample selection.
+						var samples = string.Equals( emitter.Sound.ClassName, "SoundGroup", StringComparison.OrdinalIgnoreCase )
+							? Host.GetNotifySoundPaths( pkg, emitter.Sound ).Select( SoundFile.Load ).Where( s => s != null && !s.IsError ).ToList()
+							: new List<SoundFile>();
+						if ( samples.Count == 0 && Host.GetOrCreateSound( pkg, emitter.Sound, false ) is { IsError: false } sample ) samples.Add( sample );
+						timedEvents[key] = sound = samples.Count > 0 ? MakeEvent( samples ) : null;
+					}
+					if ( sound == null ) continue;
 					var owner = Owner();
-					var continuous = owner.AddComponent<UeLoopingAmbientSound>( false );
-					continuous.Samples = choices;
-					continuous.LocalOffset = owner.WorldTransform.PointToLocal( position );
-					continuous.Enabled = true;
+					var timed = owner.AddComponent<UeTimedAmbientSound>( false );
+					timed.Sample = sound;
+					timed.LocalOffset = owner.WorldTransform.PointToLocal( position );
+					timed.Interval = emitter.Interval;
+					timed.Variance = emitter.Variance;
+					timed.Enabled = true;
 				}
 			}
-			foreach ( var emitter in amb.Emitters )
+			catch ( Exception ex )
 			{
-				var key = (emitter.Sound, amb.SoundVolume, amb.SoundPitch, amb.SoundRadius, amb.FullVolume);
-				if ( !timedEvents.TryGetValue( key, out var sound ) )
-				{
-					// Keep timed SoundGroup playback using the event's per-play sample selection.
-					var samples = string.Equals( emitter.Sound.ClassName, "SoundGroup", StringComparison.OrdinalIgnoreCase )
-						? Host.GetNotifySoundPaths( pkg, emitter.Sound ).Select( SoundFile.Load ).Where( s => s != null && !s.IsError ).ToList()
-						: new List<SoundFile>();
-					if ( samples.Count == 0 && Host.GetOrCreateSound( pkg, emitter.Sound, false ) is { IsError: false } sample ) samples.Add( sample );
-					timedEvents[key] = sound = samples.Count > 0 ? MakeEvent( samples ) : null;
-				}
-				if ( sound == null ) continue;
-				var owner = Owner();
-				var timed = owner.AddComponent<UeTimedAmbientSound>( false );
-				timed.Sample = sound;
-				timed.LocalOffset = owner.WorldTransform.PointToLocal( position );
-				timed.Interval = emitter.Interval;
-				timed.Variance = emitter.Variance;
-				timed.Enabled = true;
+				Log.Warning( $"Skipping ambient sound {pkg.PackageName}.{amb.Name}: {ex.Message}" );
 			}
 		}
 	}

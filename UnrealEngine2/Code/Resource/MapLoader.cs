@@ -74,13 +74,14 @@ public sealed partial class MapLoader : SceneLoader<UnrealEngine2Mount>
 		BuildWorldBsp( pkg, level.WorldBsp, level.SkyZone, onlySkyZone: false, parent: null, lightMaps );
 		var terrainReceivers = level.Projectors.Any( p => p.ProjectTerrain ) ? new List<ProjectorTerrain>() : null;
 		var meshReceivers = level.Projectors.Any( p => p.ProjectStaticMesh ) ? new List<ProjectorMesh>() : null;
+		var parsedStaticMeshes = new Dictionary<(string, int), UnrealStaticMeshData>();
 		BuildTerrains( pkg, level.Terrains, terrainReceivers, probeSamples );
-		BuildStaticMeshes( pkg, level.StaticMeshes, level.SkyZone, onlySkyZone: false, parent: null, meshReceivers, ambientSoundOwners, probeSamples );
+		BuildStaticMeshes( pkg, level.StaticMeshes, level.SkyZone, onlySkyZone: false, parent: null, meshReceivers, ambientSoundOwners, probeSamples, parsedStaticMeshes );
 		BuildBlockingVolumes( pkg, level.BlockingVolumes );
 		BuildGameplayVolumes( pkg, level.GameplayVolumes, level.PlayerStarts, level.CheckpointSources );
 		BuildPointActors( level.PointActors, level.LevelMusic );
 		BuildEmitters( pkg, level.Emitters, level.BeamTargets, level.SkyZone, onlySkyZone: false, parent: null );
-		BuildProjectors( pkg, level.Projectors, level.SkyZone, level.WorldBsp, terrainReceivers, meshReceivers );
+		BuildProjectors( pkg, level.Projectors, level.SkyZone, level.WorldBsp, terrainReceivers, meshReceivers, parsedStaticMeshes );
 		BuildLights( level, probeSamples );
 		BuildSpawnPoints( level.PlayerStarts );
 		BuildAmbientSounds( pkg, level.AmbientSounds, level.SkyZone );
@@ -126,6 +127,8 @@ public sealed partial class MapLoader : SceneLoader<UnrealEngine2Mount>
 		_generatedModels.Clear();
 		_generatedMaterials.Clear();
 		_generatedTextures.Clear();
+		if ( !_skybox )
+			Host?.ReleaseMapResources( _relPath );
 	}
 
 	string ModelPrefix => $"ue2map/{_mapName}{(_skybox ? "_skybox" : "")}".ToLowerInvariant();

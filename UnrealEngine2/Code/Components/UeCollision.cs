@@ -134,7 +134,7 @@ public sealed partial class UeBlockingVolume
 {
 	protected override void OnEnabled()
 	{
-		if ( ClassBlocker && !string.IsNullOrEmpty( RuleTag ) ) Scene.GetSystem<UeBarrierRules>().Add( RuleTag, UeCollision.PawnTags( BlockedClasses ) );
+		if ( ClassBlocker && !string.IsNullOrEmpty( RuleTag ) ) Scene?.GetSystem<UeBarrierRules>()?.Add( RuleTag, UeCollision.PawnTags( BlockedClasses ) );
 	}
 
 	protected override void OnDisabled()

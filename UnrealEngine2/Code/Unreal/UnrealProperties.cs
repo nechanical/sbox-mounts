@@ -46,11 +46,19 @@ public sealed class UnrealProperty
 
 public static class UnrealProperties
 {
+	const int MaxRecursionDepth = 32;
+
 	public static List<UnrealProperty> ReadProperties( UnrealReader r, UnrealPackage pkg, int endOffset )
-		=> ReadProperties( r, pkg, endOffset, out _ );
+		=> ReadProperties( r, pkg, endOffset, out _, 0 );
 
 	public static List<UnrealProperty> ReadProperties( UnrealReader r, UnrealPackage pkg, int endOffset, out bool terminatedByNone )
+		=> ReadProperties( r, pkg, endOffset, out terminatedByNone, 0 );
+
+	static List<UnrealProperty> ReadProperties( UnrealReader r, UnrealPackage pkg, int endOffset, out bool terminatedByNone, int depth )
 	{
+		if ( depth > MaxRecursionDepth )
+			throw new InvalidDataException( $"Property nesting depth exceeded {MaxRecursionDepth} in {pkg.PackageName}." );
+
 		terminatedByNone = false;
 		int limit = Math.Min( endOffset, r.End );
 		var list = new List<UnrealProperty>();
@@ -123,7 +131,7 @@ public static class UnrealProperties
 			// inside embedded .rom structs/arrays (e.g. StaticMesh.Materials, TerrainInfo.DecoLayers).
 			if ( type == UnrealPropertyType.Array )
 			{
-				int arrEnd = TryAdvanceTaggedStructArray( r, pkg, valueStart, valueEnd, limit );
+				int arrEnd = TryAdvanceTaggedStructArray( r, pkg, valueStart, valueEnd, limit, depth + 1 );
 				list.Add( new UnrealProperty
 				{
 					Name = propName,
@@ -139,7 +147,7 @@ public static class UnrealProperties
 
 			if ( type == UnrealPropertyType.Struct && !IsAtomicStruct( structName ) )
 			{
-				int structEnd = TryReadTaggedStruct( r, pkg, valueStart, valueEnd, limit, out var nested );
+				int structEnd = TryReadTaggedStruct( r, pkg, valueStart, valueEnd, limit, depth + 1, out var nested );
 				list.Add( new UnrealProperty
 				{
 					Name = propName,
@@ -163,9 +171,11 @@ public static class UnrealProperties
 		return list;
 	}
 
-	static int TryReadTaggedStruct( UnrealReader r, UnrealPackage pkg, int valueStart, int tagEnd, int limit, out List<UnrealProperty> nested )
+	static int TryReadTaggedStruct( UnrealReader r, UnrealPackage pkg, int valueStart, int tagEnd, int limit, int depth, out List<UnrealProperty> nested )
 	{
 		nested = null;
+		if ( depth > MaxRecursionDepth )
+			throw new InvalidDataException( $"Struct property nesting depth exceeded {MaxRecursionDepth} in {pkg.PackageName}." );
 		if ( valueStart >= limit ) return tagEnd;
 
 		try
@@ -173,7 +183,7 @@ public static class UnrealProperties
 			// Allow a small slack (+12 bytes) beyond tagEnd for UE2 SavePackage 3-byte object ref overflow
 			int maxEnd = tagEnd + Math.Min( limit - tagEnd, 12 );
 			r.Seek( valueStart );
-			var parsed = ReadProperties( r, pkg, maxEnd, out bool terminated );
+			var parsed = ReadProperties( r, pkg, maxEnd, out bool terminated, depth );
 			int parsedEnd = r.Position;
 
 			if ( parsedEnd <= tagEnd )
@@ -188,6 +198,10 @@ public static class UnrealProperties
 				nested = parsed;
 				return parsedEnd;
 			}
+		}
+		catch ( InvalidDataException )
+		{
+			throw;
 		}
 		catch
 		{
@@ -223,8 +237,11 @@ public static class UnrealProperties
 		}
 	}
 
-	static int TryAdvanceTaggedStructArray( UnrealReader r, UnrealPackage pkg, int valueStart, int tagEnd, int endOffset )
+	static int TryAdvanceTaggedStructArray( UnrealReader r, UnrealPackage pkg, int valueStart, int tagEnd, int endOffset, int depth )
 	{
+		if ( depth > MaxRecursionDepth )
+			throw new InvalidDataException( $"Array property nesting depth exceeded {MaxRecursionDepth} in {pkg.PackageName}." );
+
 		try
 		{
 			r.Seek( valueStart );
@@ -241,7 +258,7 @@ public static class UnrealProperties
 			int maxEnd = tagEnd + Math.Min( endOffset - tagEnd, Math.Max( 12, count * 8 ) );
 			for ( int i = 0; i < count; i++ )
 			{
-				ReadProperties( r, pkg, maxEnd, out bool terminated );
+				ReadProperties( r, pkg, maxEnd, out bool terminated, depth );
 				if ( !terminated ) return tagEnd;
 			}
 
@@ -249,6 +266,10 @@ public static class UnrealProperties
 				return tagEnd;
 			if ( r.Position > tagEnd && r.Position <= maxEnd && LooksLikeOuterPropertyOrNone( r, pkg, r.Position, endOffset ) )
 				return r.Position;
+		}
+		catch ( InvalidDataException )
+		{
+			throw;
 		}
 		catch
 		{
@@ -318,7 +339,12 @@ public static class UnrealProperties
 			case UnrealPropertyType.Object:
 			case UnrealPropertyType.Class:
 			{
-				int objRef = r.ReadCompactIndex();
+				int objRef = 0;
+				if ( rawSize > 0 )
+				{
+					var br = new UnrealReader( r.Buffer, rawOffset, rawSize );
+					objRef = br.ReadCompactIndex();
+				}
 				return new UnrealProperty
 				{
 					Name = name,
@@ -333,7 +359,12 @@ public static class UnrealProperties
 
 			case UnrealPropertyType.Name:
 			{
-				int nameIdx = r.ReadCompactIndex();
+				int nameIdx = 0;
+				if ( rawSize > 0 )
+				{
+					var br = new UnrealReader( r.Buffer, rawOffset, rawSize );
+					nameIdx = br.ReadCompactIndex();
+				}
 				return new UnrealProperty
 				{
 					Name = name,
@@ -347,6 +378,13 @@ public static class UnrealProperties
 			}
 
 			case UnrealPropertyType.Str:
+			{
+				string strVal = string.Empty;
+				if ( rawSize > 0 )
+				{
+					var br = new UnrealReader( r.Buffer, rawOffset, rawSize );
+					strVal = br.ReadFString();
+				}
 				return new UnrealProperty
 				{
 					Name = name,
@@ -354,8 +392,9 @@ public static class UnrealProperties
 					ArrayIndex = arrayIndex,
 					RawOffset = rawOffset,
 					RawSize = rawSize,
-					StringValue = r.ReadFString()
+					StringValue = strVal
 				};
+			}
 
 			case UnrealPropertyType.Vector:
 				return new UnrealProperty
@@ -447,11 +486,13 @@ public static class UnrealProperties
 		}
 	}
 
-	static bool IsAtomicStruct( string structName )
+	static readonly HashSet<string> AtomicStructs = new( StringComparer.OrdinalIgnoreCase )
 	{
-		if ( string.IsNullOrEmpty( structName ) ) return false;
-		return structName is "Vector" or "Rotator" or "Color" or "Plane" or "Quat" or "Box" or "Sphere" or "Matrix" or "Coords" or "Guid";
-	}
+		"Vector", "Rotator", "Color", "Plane", "Quat", "Box", "Sphere", "Matrix", "Coords", "Guid"
+	};
+
+	static bool IsAtomicStruct( string structName )
+		=> !string.IsNullOrEmpty( structName ) && AtomicStructs.Contains( structName );
 
 	public static UnrealProperty Find( this List<UnrealProperty> props, string name, int arrayIndex = 0 )
 	{
@@ -513,8 +554,8 @@ public static class UnrealProperties
 	{
 		if ( prop == null || prop.RawSize <= 0 ) return Array.Empty<int>();
 		var r = new UnrealReader( source.Buffer, prop.RawOffset, prop.RawSize );
-		int count = r.ReadCompactIndex();
-		if ( count <= 0 || count > 10000 ) return Array.Empty<int>();
+		int count = r.ReadCheckedCount( 1, 10000 );
+		if ( count <= 0 ) return Array.Empty<int>();
 
 		var refs = new int[count];
 		for ( int i = 0; i < count && r.Remaining > 0; i++ )

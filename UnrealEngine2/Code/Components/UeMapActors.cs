@@ -50,6 +50,11 @@ public sealed partial class UeMover : UeMapActor, Component.IPressable
 	[Property] public int NumKeys { get; set; }
 	[Property] public float MoveTime { get; set; }
 	[Property] public float StayOpenTime { get; set; }
+	[Property] public string InitialState { get; set; } = "";
+	[Property] public bool OscillatingLoop { get; set; }
+	[Property] public bool UseShortestRotation { get; set; }
+	[Property] public float ElevatorMoveSpeed { get; set; }
+	[Property] public List<string> ElevatorFloorTags { get; set; } = new();
 	[Property] public string OpeningSound { get; set; }
 	[Property] public string ClosingSound { get; set; }
 	[Property] public string OpenedSound { get; set; }
@@ -198,6 +203,17 @@ public sealed class UeSubEmitter
 	public int BeamNoisePoints { get; set; }
 	public Vector3 BeamNoiseMin { get; set; }
 	public Vector3 BeamNoiseMax { get; set; }
+	public int UseDirectionAs { get; set; }
+	public Vector3 ProjectionNormal { get; set; } = Vector3.Up;
+	public bool UseCollision { get; set; }
+	public bool UseMaxCollisions { get; set; }
+	public float MaxCollisionsMin { get; set; }
+	public float MaxCollisionsMax { get; set; }
+	public Vector3 DampingFactorMin { get; set; } = Vector3.One;
+	public Vector3 DampingFactorMax { get; set; } = Vector3.One;
+	public bool DampRotation { get; set; }
+	public Vector3 RotationDampingFactorMin { get; set; } = Vector3.One;
+	public Vector3 RotationDampingFactorMax { get; set; } = Vector3.One;
 }
 
 public sealed class UeBeamEndPoint
@@ -246,6 +262,7 @@ public sealed partial class UeProjector : UeMapActor, Component.ExecuteInEditor
 	[Property] public bool ProjectOnBackfaces { get; set; }
 	[Property] public bool Gradient { get; set; }
 	[Property] public Texture EmbeddedTexture { get; set; }
+	internal Material EmbeddedMaterial { get; set; }
 	// Projector-local position and receiver facing, grouped into clipped triangles.
 	[Property] public List<Vector4> ProjectedVertices { get; set; } = new();
 	/// <summary>Authored cull distance in Unreal units.</summary>

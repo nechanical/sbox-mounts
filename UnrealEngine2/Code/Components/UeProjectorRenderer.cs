@@ -96,13 +96,14 @@ public sealed partial class UeProjector
 	SceneCustomObject _decalObject;
 	List<Vertex> _decalVertices;
 	Material _decalMaterial;
+	Material _sourceMaterial;
 	RenderAttributes _decalAttributes;
-	static readonly Material[] _decalMaterials = new Material[4];
+	static readonly Material[] _decalMaterials = new Material[12];
 
 	protected override void OnEnabled()
 	{
 		if ( ProjectedVertices == null || ProjectedVertices.Count < 3 || Scene?.SceneWorld == null || !Graphics.IsAvailable ) return;
-		var sourceMaterial = string.IsNullOrEmpty( MaterialPath ) ? null : Material.Load( MaterialPath );
+
 		Texture texture = EmbeddedTexture;
 		if ( texture == null && !string.IsNullOrEmpty( TexturePath ) )
 		{
@@ -110,9 +111,31 @@ public sealed partial class UeProjector
 				? Texture.Load( TexturePath )
 				: UnrealEngine2Mount.FindNamedTexture( TexturePath );
 		}
-		if ( texture == null || texture.IsError )
-			texture = sourceMaterial?.GetTexture( "g_tColor" );
-		if ( texture == null || texture.IsError ) return;
+
+		// Only load the full UE2 material when the projector targets a material chain (TexRotator/Combiner/Shader/etc.)
+		// rather than a plain texture, or when the direct texture load failed.
+		Material sourceMaterial = EmbeddedMaterial;
+		if ( sourceMaterial == null && (string.IsNullOrEmpty( TexturePath ) || texture == null || texture.IsError) && !string.IsNullOrEmpty( MaterialPath ) )
+			sourceMaterial = Material.Load( MaterialPath );
+		if ( sourceMaterial is { IsError: true } )
+			sourceMaterial = null;
+
+		var binding = MaterialLoader.GetProjectorBinding( sourceMaterial );
+		int sourceMode = 0;
+		if ( binding is { IsGraph: true, GraphData: { IsError: false } } )
+		{
+			sourceMode = 2;
+		}
+		else if ( binding != null && (binding.HasUvTransform || binding.CombineOps.x >= 0f || binding.HasOpacityMap || binding.TintColor != Vector4.One) )
+		{
+			sourceMode = 1;
+		}
+		else
+		{
+			if ( texture == null || texture.IsError )
+				texture = binding?.Color ?? sourceMaterial?.GetTexture( "g_tColor" );
+			if ( texture == null || texture.IsError ) return;
+		}
 
 		int blend = FrameBufferBlendingOp switch
 		{
@@ -122,19 +145,45 @@ public sealed partial class UeProjector
 			3 => 2, // Add
 			_ => 0 // PB_AlphaBlend (2)
 		};
-		_decalMaterial = _decalMaterials[blend];
+		int slot = blend * 3 + sourceMode;
+		_decalMaterial = _decalMaterials[slot];
 		if ( _decalMaterial == null || _decalMaterial.IsError )
 		{
-			_decalMaterial = Material.Create( $"ue2_projector_{blend}", "shaders/ue2_projector.shader" );
+			_decalMaterial = Material.Create( $"ue2_projector_{blend}_{sourceMode}", "shaders/ue2_projector.shader" );
 			if ( _decalMaterial == null || _decalMaterial.IsError ) return;
 			_decalMaterial.SetFeature( "F_PROJECTOR_BLEND", blend );
-			_decalMaterials[blend] = _decalMaterial;
+			_decalMaterial.SetFeature( "F_PROJECTOR_SOURCE", sourceMode );
+			_decalMaterials[slot] = _decalMaterial;
 		}
+		_sourceMaterial = sourceMaterial;
+
 		var volume = new UeProjectorVolume( WorldTransform, ProjectedSize, Fov, MaxTraceDistance );
 		_decalAttributes = new RenderAttributes();
-		_decalAttributes.Set( "ProjectorTexture", texture );
 		_decalAttributes.Set( "ProjectorVolume", volume.ShaderParameters );
 		_decalAttributes.Set( "ProjectorGradient", Gradient );
+		if ( sourceMode == 2 )
+		{
+			_decalAttributes.Set( "ProjectorGraphData", binding.GraphData );
+			_decalAttributes.Set( "ProjectorGraphRoot", (float)binding.GraphRoot );
+		}
+		else if ( sourceMode == 1 )
+		{
+			_decalAttributes.Set( "ProjectorTexture", binding.Color ?? Texture.White );
+			_decalAttributes.Set( "ProjectorTexture2", binding.Color2 ?? Texture.White );
+			_decalAttributes.Set( "ProjectorMask", binding.Mask ?? Texture.White );
+			_decalAttributes.Set( "ProjectorOpacity", binding.Opacity ?? Texture.White );
+			_decalAttributes.Set( "ProjectorUvTransforms", binding.UvTransforms ?? Texture.Black );
+			_decalAttributes.Set( "ProjectorCombineOps", binding.CombineOps );
+			_decalAttributes.Set( "ProjectorTint", binding.TintColor );
+			_decalAttributes.Set( "ProjectorClampMode", (float)binding.ClampMode );
+			_decalAttributes.Set( "ProjectorHasOpacity", binding.HasOpacityMap ? 1f : 0f );
+			_decalAttributes.Set( "ProjectorHasUvTransform", binding.HasUvTransform );
+		}
+		else
+		{
+			_decalAttributes.Set( "ProjectorTexture", texture );
+		}
+
 		_decalVertices = new List<Vertex>( ProjectedVertices.Count );
 		foreach ( var point in ProjectedVertices )
 		{
@@ -176,6 +225,9 @@ public sealed partial class UeProjector
 		_decalObject = null;
 		_decalVertices = null;
 		_decalMaterial = null;
+		_sourceMaterial = null;
 		_decalAttributes = null;
 	}
+
+	protected override void OnDestroy() => OnDisabled();
 }

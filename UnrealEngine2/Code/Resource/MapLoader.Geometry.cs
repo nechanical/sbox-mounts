@@ -57,16 +57,18 @@ public sealed partial class MapLoader
 				bool unlit = pf.HasFlag( UnrealPolyFlags.Unlit );
 				bool modulated = pf.HasFlag( UnrealPolyFlags.Modulated );
 
-				if ( !unlit && lightMaps != null
-					&& node.SectionIndex >= 0 && node.SectionIndex < bsp.Sections.Length )
+				if ( node.SectionIndex >= 0 && node.SectionIndex < bsp.Sections.Length )
 				{
 					var cand = bsp.Sections[node.SectionIndex];
-					if ( node.FirstVertex >= 0 && node.FirstVertex + node.NumVertices <= cand.Vertices.Length
-						&& cand.LightMapTextureIndex >= 0 && cand.LightMapTextureIndex < lightMaps.Length
-						&& lightMaps[cand.LightMapTextureIndex]?.GpuTexture != null )
+					if ( node.FirstVertex >= 0 && node.FirstVertex + node.NumVertices <= cand.Vertices.Length )
 					{
 						section = cand;
-						lmTexIdx = cand.LightMapTextureIndex;
+						if ( !unlit && lightMaps != null
+							&& cand.LightMapTextureIndex >= 0 && cand.LightMapTextureIndex < lightMaps.Length
+							&& lightMaps[cand.LightMapTextureIndex]?.GpuTexture != null )
+						{
+							lmTexIdx = cand.LightMapTextureIndex;
+						}
 					}
 				}
 
@@ -141,17 +143,38 @@ public sealed partial class MapLoader
 
 				if ( visible )
 				{
-					float dx = uePt.X - basePt.X;
-					float dy = uePt.Y - basePt.Y;
-					float dz = uePt.Z - basePt.Z;
-
-					float u = (dx * texU.X + dy * texU.Y + dz * texU.Z) / texW;
-					float v = (dx * texV.X + dy * texV.Y + dz * texV.Z) / texH;
+					float u;
+					float v;
 					Vector2 lmUv = Vector2.Zero;
 					if ( section != null )
 					{
 						var sv = section.Vertices[node.FirstVertex + i];
-						lmUv = new Vector2( sv.LightMapU, sv.LightMapV );
+						float dpx = sv.Position.X - uePt.X;
+						float dpy = sv.Position.Y - uePt.Y;
+						float dpz = sv.Position.Z - uePt.Z;
+						if ( dpx * dpx + dpy * dpy + dpz * dpz <= 0.25f )
+						{
+							u = sv.U;
+							v = sv.V;
+						}
+						else
+						{
+							float dx = uePt.X - basePt.X;
+							float dy = uePt.Y - basePt.Y;
+							float dz = uePt.Z - basePt.Z;
+							u = (dx * texU.X + dy * texU.Y + dz * texU.Z) / texW;
+							v = (dx * texV.X + dy * texV.Y + dz * texV.Z) / texH;
+						}
+						if ( lmTexIdx >= 0 )
+							lmUv = new Vector2( sv.LightMapU, sv.LightMapV );
+					}
+					else
+					{
+						float dx = uePt.X - basePt.X;
+						float dy = uePt.Y - basePt.Y;
+						float dz = uePt.Z - basePt.Z;
+						u = (dx * texU.X + dy * texU.Y + dz * texU.Z) / texW;
+						v = (dx * texV.X + dy * texV.Y + dz * texV.Z) / texH;
 					}
 					batch.AddVertex( new UeBspVertex( pos, nrm, new Vector2( u, v ), lmUv, Color.White ) );
 				}

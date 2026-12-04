@@ -73,9 +73,12 @@ bool NextTimelineLeaf( inout UeTimelineCursor c, out int leaf, out float weight 
 		SelectUeFrame( node, current, previous, mix );
 		node = current;
 		if ( mix >= 1.0 ) continue;
-		c.nodes[c.count] = previous;
-		c.weights[c.count++] = weight * (1.0 - mix);
-		weight *= mix;
+		if ( c.count < 16 )
+		{
+			c.nodes[c.count] = previous;
+			c.weights[c.count++] = weight * (1.0 - mix);
+			weight *= mix;
+		}
 	}
 	leaf = node;
 	return true;
@@ -117,16 +120,34 @@ struct UeInputFrame
 	float4 second;
 };
 
+float4 EvaluateFadeColor( int node, float4 input, bool linear )
+{
+	float4 c1 = UeUvRow( node + 1 );
+	float4 c2 = UeUvRow( node + 2 );
+	float w = 0.0;
+	if ( input.y > 0.0001 )
+	{
+		float phase = frac( ( g_flTime + input.z ) / input.y );
+		w = input.w > 0.5 ? ( 0.5 - 0.5 * cos( phase * 6.28318530718 ) ) : ( 1.0 - abs( phase * 2.0 - 1.0 ) );
+	}
+	float4 c = lerp( c1, c2, w );
+	#if !S_MODULATE_BLEND
+		if ( !linear ) c.rgb = SrgbGammaToLinear( saturate( c.rgb ) );
+	#endif
+	return c;
+}
+
 // Resolve one expression depth-first. Each sample owns its UV path. A nested
 // blend applies to its evaluated children before its parent consumes the result.
 float4 EvaluateUeInput( int node, float2 uv, float3 reflectWorld, bool linear )
 {
-	// Pure texture inputs bypass the expression stack even on a graph material.
+	// Pure texture or fade-color inputs bypass the expression stack even on a graph material.
 	if ( node == 0 ) return 1.0;
 	if ( node > 0 )
 	{
 		float4 input = UeUvRow( node );
 		if ( input.x <= 2.0 ) return SampleGraphTexture( node, input, uv, reflectWorld, linear );
+		if ( input.x == 5.0 ) return EvaluateFadeColor( node, input, linear );
 	}
 
 	UeInputFrame stack[16] = {};
@@ -158,6 +179,8 @@ float4 EvaluateUeInput( int node, float2 uv, float3 reflectWorld, bool linear )
 			float4 input = UeUvRow( node );
 			if ( input.x <= 2.0 )
 				value = SampleGraphTexture( node, input, uv, reflectWorld, linear );
+			else if ( input.x == 5.0 )
+				value = EvaluateFadeColor( node, input, linear );
 			else if ( input.x == 3.0 )
 			{
 				if ( step == 0 ) { child = (int)input.y; descend = true; }
@@ -177,7 +200,7 @@ float4 EvaluateUeInput( int node, float2 uv, float3 reflectWorld, bool linear )
 			}
 		}
 
-		if ( descend )
+		if ( descend && depth < 16 )
 		{
 			// MaterialLoader bounds the source graph to twelve links, plus a flipbook leaf.
 			UeInputFrame parent;

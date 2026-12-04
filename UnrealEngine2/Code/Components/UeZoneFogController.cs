@@ -14,6 +14,7 @@ public sealed class UeFogZone
 	public string Name { get; set; }
 	public int Index { get; set; }
 	public bool Enabled { get; set; }
+	public bool ClearToFogColor { get; set; }
 	public Vector2 Range { get; set; }
 	public Color Color { get; set; }
 }
@@ -41,14 +42,21 @@ public sealed class UeZoneFogController : Component, Component.ExecuteInEditor
 		return 0;
 	}
 
-	public void ApplyZoneAt( Vector3 position )
+	public void ApplyZoneAt( Vector3 position ) => ApplyZoneAt( position, null );
+
+	void ApplyZoneAt( Vector3 position, CameraComponent camera )
 	{
 		if ( Fog == null ) return;
-		int index = ZoneAt( position );
+		int index = Nodes.Count > 0 ? ZoneAt( position ) : (Zones.FirstOrDefault()?.Index ?? 0);
 		var zone = Zones.FirstOrDefault( z => z.Index == index ) ?? Zones.FirstOrDefault( z => z.Index == 0 );
 		bool enabled = zone?.Enabled == true;
 		if ( Fog.FogEnabled != enabled )
 			Fog.FogEnabled = enabled;
+		if ( camera != null && zone?.ClearToFogColor == true )
+		{
+			if ( camera.BackgroundColor != zone.Color )
+				camera.BackgroundColor = zone.Color;
+		}
 		if ( !enabled ) return;
 		if ( Fog.DistanceRange != zone.Range ) Fog.DistanceRange = zone.Range;
 		if ( Fog.Color != zone.Color ) Fog.Color = zone.Color;
@@ -60,7 +68,7 @@ public sealed class UeZoneFogController : Component, Component.ExecuteInEditor
 		if ( camera == null && Scene != null )
 			camera = Scene.GetAllComponents<CameraComponent>().FirstOrDefault( c => c.Active );
 		if ( camera != null )
-			ApplyZoneAt( WorldTransform.PointToLocal( camera.WorldPosition ) );
+			ApplyZoneAt( WorldTransform.PointToLocal( camera.WorldPosition ), camera );
 	}
 
 	protected override void OnUpdate() => UpdateForCamera();

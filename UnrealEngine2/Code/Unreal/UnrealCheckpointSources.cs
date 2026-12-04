@@ -28,14 +28,21 @@ internal static class UnrealCheckpointSources
 		var initialEvents = ReadMatchStartEvents( pkg, actors );
 		foreach ( var export in actors.Where( e => e.ClassName.Equals( "KF_StoryObjective", StringComparison.OrdinalIgnoreCase ) && e.SerialSize > 0 ) )
 		{
-			var reader = pkg.CreateExportReader( export );
-			var properties = pkg.ReadObjectHeader( reader, export );
-			string objective = properties.GetString( "ObjectiveName", export.ObjectName );
-			bool initialWave = initialEvents.Contains( properties.GetString( "Tag", "" ) ) && IsWholeWaveObjective( pkg, reader, properties );
-			foreach ( var (property, stage) in Events )
-				foreach ( var eventName in ReadNames( pkg, reader, properties.Find( property ) ) )
-					if ( result.TryGetValue( eventName, out var sources ) )
-						sources.Add( new( objective, stage, initialWave && stage == "Completion" ) );
+			try
+			{
+				var reader = pkg.CreateExportReader( export );
+				var properties = pkg.ReadObjectHeader( reader, export );
+				string objective = properties.GetString( "ObjectiveName", export.ObjectName );
+				bool initialWave = initialEvents.Contains( properties.GetString( "Tag", "" ) ) && IsWholeWaveObjective( pkg, reader, properties );
+				foreach ( var (property, stage) in Events )
+					foreach ( var eventName in ReadNames( pkg, reader, properties.Find( property ) ) )
+						if ( result.TryGetValue( eventName, out var sources ) )
+							sources.Add( new( objective, stage, initialWave && stage == "Completion" ) );
+			}
+			catch ( Exception ex )
+			{
+				Log.Warning( $"Skipping unreadable story objective {pkg.PackageName}.{export.FullName}: {ex.Message}" );
+			}
 		}
 		return result;
 	}
@@ -58,17 +65,24 @@ internal static class UnrealCheckpointSources
 		var events = new HashSet<string>( StringComparer.OrdinalIgnoreCase ) { "MatchInProgress" };
 		foreach ( var export in actors.Where( e => e.ClassName.Equals( "KF_DialogueSpot", StringComparison.OrdinalIgnoreCase ) && e.SerialSize > 0 ) )
 		{
-			var reader = pkg.CreateExportReader( export );
-			var properties = pkg.ReadObjectHeader( reader, export );
-			if ( !string.Equals( properties.GetString( "Tag" ), "MatchInProgress", StringComparison.OrdinalIgnoreCase ) ) continue;
-			foreach ( var dialogue in UnrealProperties.ReadStructArray( properties.Find( "Dialogues" ), reader, pkg ) )
+			try
 			{
-				var dialogueEvents = dialogue.Find( "Events" )?.StructProperties;
-				if ( dialogueEvents == null ) continue;
-				string required = dialogueEvents.GetString( "RequiredEvent", "None" );
-				if ( !required.Equals( "None", StringComparison.OrdinalIgnoreCase ) && !events.Contains( required ) ) break;
-				Add( dialogueEvents.GetString( "DisplayingEvent" ) );
-				Add( dialogueEvents.GetString( "DisplayedEvent" ) );
+				var reader = pkg.CreateExportReader( export );
+				var properties = pkg.ReadObjectHeader( reader, export );
+				if ( !string.Equals( properties.GetString( "Tag" ), "MatchInProgress", StringComparison.OrdinalIgnoreCase ) ) continue;
+				foreach ( var dialogue in UnrealProperties.ReadStructArray( properties.Find( "Dialogues" ), reader, pkg ) )
+				{
+					var dialogueEvents = dialogue.Find( "Events" )?.StructProperties;
+					if ( dialogueEvents == null ) continue;
+					string required = dialogueEvents.GetString( "RequiredEvent", "None" );
+					if ( !required.Equals( "None", StringComparison.OrdinalIgnoreCase ) && !events.Contains( required ) ) break;
+					Add( dialogueEvents.GetString( "DisplayingEvent" ) );
+					Add( dialogueEvents.GetString( "DisplayedEvent" ) );
+				}
+			}
+			catch ( Exception ex )
+			{
+				Log.Warning( $"Skipping unreadable dialogue spot {pkg.PackageName}.{export.FullName}: {ex.Message}" );
 			}
 		}
 
@@ -77,27 +91,34 @@ internal static class UnrealCheckpointSources
 		var startupSignals = new HashSet<string>( events, StringComparer.OrdinalIgnoreCase );
 		foreach ( var export in actors.Where( e => e.ClassName.Equals( "ScriptedTrigger", StringComparison.OrdinalIgnoreCase ) && e.SerialSize > 0 ) )
 		{
-			var reader = pkg.CreateExportReader( export );
-			var properties = pkg.ReadObjectHeader( reader, export );
-			var actions = UnrealProperties.ReadObjectRefArray( properties.Find( "Actions" ), reader );
-			if ( actions.Length == 0 || pkg.ResolveRef( actions[0] ).LocalExport is not { } first
-				|| !first.ClassName.Equals( "ACTION_WAITFOREVENT", StringComparison.OrdinalIgnoreCase ) ) continue;
-			var wait = pkg.ReadObjectHeader( pkg.CreateExportReader( first ), first );
-			if ( !startupSignals.Contains( wait.GetString( "ExternalEvent", "" ) ) ) continue;
-			foreach ( var index in actions.Skip( 1 ) )
+			try
 			{
-				if ( pkg.ResolveRef( index ).LocalExport is not { } action ) break;
-				switch ( action.ClassName.ToUpperInvariant() )
+				var reader = pkg.CreateExportReader( export );
+				var properties = pkg.ReadObjectHeader( reader, export );
+				var actions = UnrealProperties.ReadObjectRefArray( properties.Find( "Actions" ), reader );
+				if ( actions.Length == 0 || pkg.ResolveRef( actions[0] ).LocalExport is not { } first
+					|| !first.ClassName.Equals( "ACTION_WAITFOREVENT", StringComparison.OrdinalIgnoreCase ) ) continue;
+				var wait = pkg.ReadObjectHeader( pkg.CreateExportReader( first ), first );
+				if ( !startupSignals.Contains( wait.GetString( "ExternalEvent", "" ) ) ) continue;
+				foreach ( var index in actions.Skip( 1 ) )
 				{
-					case "ACTION_WAITFORTIMER":
-					case "ACTION_LOCALIZEDMESSAGE":
-						continue;
-					case "ACTION_TRIGGEREVENT":
-						var signal = pkg.ReadObjectHeader( pkg.CreateExportReader( action ), action );
-						Add( signal.GetString( "Event" ) );
-						continue;
+					if ( pkg.ResolveRef( index ).LocalExport is not { } action ) break;
+					switch ( action.ClassName.ToUpperInvariant() )
+					{
+						case "ACTION_WAITFORTIMER":
+						case "ACTION_LOCALIZEDMESSAGE":
+							continue;
+						case "ACTION_TRIGGEREVENT":
+							var signal = pkg.ReadObjectHeader( pkg.CreateExportReader( action ), action );
+							Add( signal.GetString( "Event" ) );
+							continue;
+					}
+					break;
 				}
-				break;
+			}
+			catch ( Exception ex )
+			{
+				Log.Warning( $"Skipping unreadable scripted trigger {pkg.PackageName}.{export.FullName}: {ex.Message}" );
 			}
 		}
 		return events;

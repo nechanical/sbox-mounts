@@ -392,6 +392,8 @@ public static class UnrealSkeletalMesh
 
 				int startFrame = r.ReadInt32();
 				int numFrames = r.ReadInt32();
+				if ( numFrames < 0 || numFrames > 8192 )
+					throw new InvalidDataException( $"Invalid animation sequence frame count {numFrames} in {pkg.PackageName}.{export.FullName}:{seqName}." );
 
 				int notifyCount = r.ReadCheckedCount( 6, 1024 );
 				var notifies = new UnrealAnimNotify[notifyCount];
@@ -408,7 +410,7 @@ public static class UnrealSkeletalMesh
 					StartFrame = startFrame,
 					NumFrames = numFrames,
 					Notifies = notifies,
-					Rate = rate > 0f ? rate : 30f
+					Rate = float.IsFinite( rate ) && rate > 0.1f && rate <= 1000f ? rate : 30f
 				} );
 			}
 		}

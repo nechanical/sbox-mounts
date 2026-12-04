@@ -8,7 +8,8 @@ FEATURES
 	#include "common/features.hlsl"
 	Feature( F_ALPHA_TEST, 0..1, "Translucent" );
 	Feature( F_TRANSLUCENT, 0..1, "Translucent" );
-	Feature( F_MODULATE_BLEND, 0..2 ( 0="Off", 1="Modulate 2x", 2="Darken" ), "Blending" );
+	Feature( F_MODULATE_BLEND, 0..3 ( 0="Off", 1="Modulate 2x", 2="Darken", 3="Alpha Modulate" ), "Blending" );
+	Feature( F_NO_ZTEST, 0..1, "Rendering" );
 	Feature( F_UV_TRANSFORM, 0..1, "Texture Coordinates" );
 	Feature( F_MATERIAL_GRAPH, 0..1, "Material Graph" );
 	Feature( F_UE_SKEL_SCALE, 0..1, "Skeletal Mesh" );
@@ -20,6 +21,7 @@ FEATURES
 	FeatureRule( Allow1( F_BAKED_LIGHTING, F_UE_SKEL_SCALE ), "Skeletal meshes are dynamically lit" );
 	FeatureRule( Allow1( F_BAKED_LIGHTING, F_MODULATE_BLEND ), "Modulate blend is unlit" );
 	FeatureRule( Allow1( F_BAKED_LIGHTING, F_ADDITIVE_BLEND ), "Additive blend is unlit" );
+	FeatureRule( Allow1( F_BAKED_LIGHTING, F_NO_ZTEST ), "ZTest-off overlays are unbaked" );
 }
 
 MODES
@@ -83,8 +85,27 @@ PS
 	StaticCombo( S_TRANSLUCENT, F_TRANSLUCENT, Sys( ALL ) );
 	StaticCombo( S_ADDITIVE_BLEND, F_ADDITIVE_BLEND, Sys( ALL ) );
 	StaticCombo( S_MODULATE_BLEND, F_MODULATE_BLEND, Sys( ALL ) );
+	StaticCombo( S_NO_ZTEST, F_NO_ZTEST, Sys( ALL ) );
 	StaticCombo( S_UV_TRANSFORM, F_UV_TRANSFORM, Sys( ALL ) );
 	StaticCombo( S_MATERIAL_GRAPH, F_MATERIAL_GRAPH, Sys( ALL ) );
+
+	StaticComboRule( Allow1( S_UV_TRANSFORM, S_MATERIAL_GRAPH ) );
+	StaticComboRule( Allow1( S_MODULATE_BLEND, S_ADDITIVE_BLEND ) );
+	StaticComboRule( Allow1( S_BAKED_LIGHTING, S_MODULATE_BLEND ) );
+	StaticComboRule( Allow1( S_BAKED_LIGHTING, S_ADDITIVE_BLEND ) );
+	StaticComboRule( Allow1( S_BAKED_LIGHTING, S_NO_ZTEST ) );
+	StaticComboRule( Allow1( S_MODE_DEPTH, S_TRANSLUCENT ) );
+	StaticComboRule( Allow1( S_MODE_DEPTH, S_ADDITIVE_BLEND ) );
+	StaticComboRule( Allow1( S_MODE_DEPTH, S_MODULATE_BLEND ) );
+	StaticComboRule( Allow1( S_MODE_DEPTH, S_NO_ZTEST ) );
+	StaticComboRule( Requires1( S_ADDITIVE_BLEND, S_TRANSLUCENT ) );
+	StaticComboRule( Requires1( S_MODULATE_BLEND, S_TRANSLUCENT ) );
+
+	#if S_NO_ZTEST
+		#define DEPTH_STATE_ALREADY_SET
+		RenderState( DepthEnable, false );
+		RenderState( DepthWriteEnable, false );
+	#endif
 
 	#if S_MODULATE_BLEND
 		#define BLEND_MODE_ALREADY_SET
@@ -93,9 +114,12 @@ PS
 		#if S_MODULATE_BLEND == 1
 			RenderState( SrcBlend, DEST_COLOR );
 			RenderState( DstBlend, SRC_COLOR );
-		#else
+		#elif S_MODULATE_BLEND == 2
 			RenderState( SrcBlend, ZERO );
 			RenderState( DstBlend, INV_SRC_COLOR );
+		#else
+			RenderState( SrcBlend, DEST_COLOR );
+			RenderState( DstBlend, INV_SRC_ALPHA );
 		#endif
 		RenderState( SrcBlendAlpha, ZERO );
 		RenderState( DstBlendAlpha, ONE );
@@ -150,16 +174,7 @@ PS
 	float g_flUnlit < Default( 0.0 ); >;
 	float g_flAmbientGlow < Default( 0.0 ); >;
 
-	#if S_UV_TRANSFORM
-		CreateInputTexture2D( UeUvTransforms, Linear, 32, "None", "_uvtransforms", ",0/,0/0", Default4( 0, 0, 0, 0 ) );
-		Texture2D g_tUeUvTransforms < Channel( RGBA, Box( UeUvTransforms ), Linear ); OutputFormat( RGBA32323232F ); SrgbRead( false ); >;
-
-		float4 UeUvRow( uint row )
-		{
-			return g_tUeUvTransforms.Load( int3( row, 0, 0 ) );
-		}
-
-	#elif S_MATERIAL_GRAPH
+	#if S_MATERIAL_GRAPH
 		CreateInputTexture2D( UeGraphData, Linear, 32, "None", "_graph", ",0/,0/0", Default4( 0, 0, 0, 0 ) );
 		Texture2D g_tUeGraphData < Channel( RGBA, Box( UeGraphData ), Linear ); OutputFormat( RGBA32323232F ); SrgbRead( false ); >;
 		float g_flUeGraphRoot < Default( 0.0 ); >;
@@ -167,112 +182,17 @@ PS
 		{
 			return g_tUeGraphData.Load( int3( row % 256, row / 256, 0 ) );
 		}
-	#endif
+	#elif S_UV_TRANSFORM
+		CreateInputTexture2D( UeUvTransforms, Linear, 32, "None", "_uvtransforms", ",0/,0/0", Default4( 0, 0, 0, 0 ) );
+		Texture2D g_tUeUvTransforms < Channel( RGBA, Box( UeUvTransforms ), Linear ); OutputFormat( RGBA32323232F ); SrgbRead( false ); >;
 
-	#if S_UV_TRANSFORM || S_MATERIAL_GRAPH
-		float OscillateAxis( float uv, float mode, float rate, float pivot, float amplitude, float phase, float seed )
+		float4 UeUvRow( uint row )
 		{
-			float time = g_flTime * rate;
-			float cycle = frac( time );
-			if ( mode == 3.0 )
-			{
-				// Hold a deterministic offset for each cycle. UE2 uses the native random stream.
-				float step = floor( time - phase );
-				return uv + (step < 1.0 ? 0.0 : frac( sin( step * 27.17 + seed ) * 43758.5453 ) * amplitude);
-			}
-			float angle = cycle * (mode == 2.0 ? 1.57079632679 : 6.28318530718) + phase * 6.28318530718;
-			float oscillation = amplitude * sin( angle );
-			if ( mode == 0.0 ) return uv + oscillation;
-			return pivot + (uv - pivot) * (1.0 + oscillation);
-		}
-
-		float2 TransformUeUv( float2 uv, uint row )
-		{
-			float4 rotationAndMode = UeUvRow( row );
-			float4 rateAndPivotU = UeUvRow( row + 1 );
-			float mode = rotationAndMode.w;
-			if ( mode == -2.0 )
-			{
-				float4 amplitudeAndPhase = UeUvRow( row + 2 );
-				return float2(
-					OscillateAxis( uv.x, rotationAndMode.x, rateAndPivotU.x, rateAndPivotU.z, amplitudeAndPhase.x, amplitudeAndPhase.z, 7.41 ),
-					OscillateAxis( uv.y, rotationAndMode.y, rateAndPivotU.y, rateAndPivotU.w, amplitudeAndPhase.y, amplitudeAndPhase.w, 91.53 ) );
-			}
-			if ( mode < 0.0 )
-				return uv * rotationAndMode.xy + rateAndPivotU.xy + g_flTime * rateAndPivotU.zw;
-
-			float4 amplitudeAndPivotV = UeUvRow( row + 2 );
-			float2 pivot = float2( rateAndPivotU.w, amplitudeAndPivotV.w );
-			float3 angle = rotationAndMode.xyz;
-			uv -= pivot;
-			if ( mode == 0.0 )
-			{
-				float s, c;
-				sincos( angle.y, s, c );
-				return pivot + float2( c * uv.x - s * uv.y, s * uv.x + c * uv.y );
-			}
-			if ( mode == 1.0 )
-				angle *= g_flTime;
-			else
-				angle += amplitudeAndPivotV.xyz * sin( 6.28318530718 * ( frac( rateAndPivotU.xyz * g_flTime ) + frac( UeUvRow( row + 3 ).xyz ) ) );
-
-			// XY of (u,v,1) times UE2's pitch/yaw/roll rotation matrix.
-			float3 s, c;
-			sincos( angle, s, c );
-			float x = uv.x * c.x + ( uv.y * s.z - c.z ) * s.x;
-			float y = uv.y * c.z + s.z;
-			return pivot + float2( x * c.y - y * s.y, x * s.y + y * c.y );
+			return g_tUeUvTransforms.Load( int3( row, 0, 0 ) );
 		}
 	#endif
 
-	float4 SampleClamped( Texture2D tex, float2 uv, uint clampMode )
-	{
-		if ( clampMode == 1 ) return tex.Sample( g_sUeClampWrap, uv );
-		if ( clampMode == 2 ) return tex.Sample( g_sUeWrapClamp, uv );
-		if ( clampMode == 3 ) return tex.Sample( g_sUeClampClamp, uv );
-		return tex.Sample( g_sUeWrapWrap, uv );
-	}
-
-	float4 CombineUeInputs( float4 primary, float4 secondary, float4 mask, float4 ops )
-	{
-		// The UE2 combiner operates on authored RGB, including the mask when used as color.
-		#if !S_MODULATE_BLEND
-			primary.rgb = SrgbLinearToGamma( saturate( primary.rgb ) );
-			secondary.rgb = SrgbLinearToGamma( saturate( secondary.rgb ) );
-			mask.rgb = SrgbLinearToGamma( saturate( mask.rgb ) );
-		#endif
-		float maskA = ops.z > 0.5 ? 1.0 - mask.a : mask.a;
-		float3 rgb = primary.rgb;
-		if ( ops.x == 1 ) rgb = secondary.rgb;
-		else if ( ops.x == 2 ) rgb = primary.rgb * secondary.rgb;
-		else if ( ops.x == 3 ) rgb = primary.rgb + secondary.rgb;
-		else if ( ops.x == 4 ) rgb = primary.rgb - secondary.rgb;
-		else if ( ops.x == 5 ) rgb = lerp( primary.rgb, secondary.rgb, maskA );
-		else if ( ops.x == 6 ) rgb = primary.rgb + secondary.rgb * maskA;
-		else if ( ops.x == 7 ) rgb = mask.rgb;
-
-		float alpha = maskA;
-		if ( ops.y == 1 ) alpha = primary.a * secondary.a;
-		else if ( ops.y == 2 ) alpha = saturate( primary.a + secondary.a );
-		else if ( ops.y == 3 ) alpha = primary.a;
-		else if ( ops.y == 4 ) alpha = secondary.a;
-		rgb = saturate( rgb * ops.w );
-		#if !S_MODULATE_BLEND
-			rgb = SrgbGammaToLinear( rgb );
-		#endif
-		return float4( rgb, alpha );
-	}
-
-	float4 ApplyUeTint( float4 color, float4 tint )
-	{
-		#if S_MODULATE_BLEND
-			color.rgb *= tint.rgb;
-		#else
-			color.rgb *= SrgbGammaToLinear( saturate( tint.rgb ) );
-		#endif
-		color.a *= tint.a;
-		return color;
-	}
+	#include "ue2_uv_common.hlsl"
 
 	#if S_MATERIAL_GRAPH
 		#include "ue2_material_graph.hlsl"
@@ -322,9 +242,13 @@ PS
 				{
 					// UE2 ModulateSpecular2X blends the specular stage with 2x modulate over Diffuse
 					// in gamma space rather than adding an unlit specular pass.
-					float3 diffGamma = SrgbLinearToGamma( saturate( color.rgb ) );
-					float3 specGamma = SrgbLinearToGamma( saturate( highlight ) );
-					color.rgb = SrgbGammaToLinear( saturate( diffGamma * lerp( 1.0.xxx, specGamma * 2.0, mask ) ) );
+					#if S_MODULATE_BLEND
+						color.rgb = saturate( color.rgb * lerp( 1.0.xxx, highlight * 2.0, mask ) );
+					#else
+						float3 diffGamma = SrgbLinearToGamma( saturate( color.rgb ) );
+						float3 specGamma = SrgbLinearToGamma( saturate( highlight ) );
+						color.rgb = SrgbGammaToLinear( saturate( diffGamma * lerp( 1.0.xxx, specGamma * 2.0, mask ) ) );
+					#endif
 				}
 				else
 				{
@@ -406,11 +330,21 @@ PS
 
 		#if S_MODULATE_BLEND && !S_MODE_DEPTH
 			float3 factor = saturate( col.rgb + emission );
-			if ( g_bFogEnabled )
-			{
-				float neutral = S_MODULATE_BLEND == 1 ? 0.5 : 0.0;
-				factor = lerp( neutral.xxx, factor, Fog::Transmittance( i.vPositionWithOffsetWs + g_vHighPrecisionLightingOffsetWs.xyz, i.vPositionSs.xy ) );
-			}
+			#if S_MODULATE_BLEND == 3
+				factor = SrgbGammaToLinear( factor );
+				if ( g_bFogEnabled )
+				{
+					float fogT = Fog::Transmittance( i.vPositionWithOffsetWs + g_vHighPrecisionLightingOffsetWs.xyz, i.vPositionSs.xy );
+					factor *= fogT;
+					alpha *= fogT;
+				}
+			#else
+				if ( g_bFogEnabled )
+				{
+					float neutral = S_MODULATE_BLEND == 1 ? 0.5 : 0.0;
+					factor = lerp( neutral.xxx, factor, Fog::Transmittance( i.vPositionWithOffsetWs + g_vHighPrecisionLightingOffsetWs.xyz, i.vPositionSs.xy ) );
+				}
+			#endif
 			return float4( factor, alpha );
 		#else
 		if ( g_flUnlit > 0.5 )

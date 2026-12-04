@@ -143,9 +143,8 @@ public sealed class UnrealStaticMeshPlacement
 public sealed record UnrealMapActor( string Name, string ClassName, List<UnrealProperty> Properties )
 {
 	/// <summary>
-	/// The table entry for this exact class, which decides what a point actor or mover imports as. A placed
-	/// subclass such as KFUseTrigger_Story has none and imports as a plain marker or mover. Teleporters are the
-	/// exception and take the entry of their nearest listed ancestor.
+	/// The table entry for this actor's nearest listed class in its lineage, which decides what a point actor,
+	/// mover, or projector imports as while retaining the placed subclass's original <see cref="ClassName"/>.
 	/// </summary>
 	public UnrealActorSpec Spec { get; init; }
 	/// <summary>The scene tag of the nearest listed class in this actor's lineage.</summary>
@@ -240,8 +239,8 @@ public sealed class UnrealTerrainLayer
 
 		// UE rotates the projection axes by LayerRotation, and the texture axes in the
 		// opposite direction. The heightmap origin contributes to pan before texture rotation.
-		float panX = -gridOrigin.X / (sx * sx * sx) - UPan * us;
-		float panY = -gridOrigin.Y / (sy * sy * sy) - VPan * vs;
+		float panX = -gridOrigin.X / sx - UPan * us;
+		float panY = -gridOrigin.Y / sy - VPan * vs;
 		return (
 			new UPlane( (cl * ct / sx + sl * st / sy) / us, (-sl * ct / sx + cl * st / sy) / us, 0, (panX * ct + panY * st) / us ),
 			new UPlane( (-cl * st / sx + sl * ct / sy) / vs, (sl * st / sx + cl * ct / sy) / vs, 0, (-panX * st + panY * ct) / vs )
@@ -374,6 +373,17 @@ public sealed class UnrealSubEmitter
 	public int BeamNoisePoints { get; init; }
 	public UVec3 BeamNoiseMin { get; init; }
 	public UVec3 BeamNoiseMax { get; init; }
+	public int UseDirectionAs { get; init; }
+	public UVec3 ProjectionNormal { get; init; } = new( 0f, 0f, 1f );
+	public bool UseCollision { get; init; }
+	public bool UseMaxCollisions { get; init; }
+	public float MaxCollisionsMin { get; init; }
+	public float MaxCollisionsMax { get; init; }
+	public UVec3 DampingFactorMin { get; init; } = new( 1f, 1f, 1f );
+	public UVec3 DampingFactorMax { get; init; } = new( 1f, 1f, 1f );
+	public bool DampRotation { get; init; }
+	public UVec3 RotationDampingFactorMin { get; init; } = new( 1f, 1f, 1f );
+	public UVec3 RotationDampingFactorMax { get; init; } = new( 1f, 1f, 1f );
 }
 
 public sealed class UnrealEmitterActor
@@ -497,7 +507,7 @@ public static class UnrealLevel
 					positions.Add( actor.Location );
 				}
 				if ( cls.Kind == null ) continue;
-				actor = actor with { Spec = table.Find( exp.ClassName ), SceneTag = cls.Spec?.Tag };
+				actor = actor with { Spec = cls.Spec, SceneTag = cls.Spec?.Tag };
 				cls.ApplyDefaults( actor.Properties );
 				if ( ReadAmbientSoundActor( pkg, exp, reader, actor.Properties ) is { } sound ) ambientSounds.Add( sound );
 				if ( cls.Role is { } role )
@@ -1384,7 +1394,7 @@ public static class UnrealLevel
 
 	static (UPlane U, UPlane V)? ReadTerrainMatrix( UnrealPackage pkg, UnrealReader source, UnrealProperty matrix )
 	{
-		if ( matrix?.StructName != "Matrix" ) return null;
+		if ( !string.Equals( matrix?.StructName, "Matrix", StringComparison.OrdinalIgnoreCase ) ) return null;
 		var r = new UnrealReader( source.Buffer, matrix.RawOffset, matrix.RawSize );
 		UPlane x, y, z, w;
 		if ( r.Length == 64 )
@@ -1403,7 +1413,7 @@ public static class UnrealLevel
 				UPlane? ReadRow( string name )
 				{
 					var row = rows.Find( name );
-					if ( row?.StructName != "Plane" ) return null;
+					if ( !string.Equals( row?.StructName, "Plane", StringComparison.OrdinalIgnoreCase ) ) return null;
 					var rr = new UnrealReader( r.Buffer, row.RawOffset, row.RawSize );
 					if ( rr.Length == 16 ) return rr.ReadPlane();
 					var fields = UnrealProperties.ReadProperties( rr, pkg, rr.End );
@@ -1544,6 +1554,9 @@ public static class UnrealLevel
 					var (spsMin, spsMax) = ReadRangeVector( sp.Find( "SpinsPerSecondRange" ), sr, owner, default, default );
 					var (delayMin, delayMax) = ReadRange( sp.Find( "InitialDelayRange" ), sr, owner, 0f, 0f );
 					var (beamMin, beamMax) = ReadRange( sp.Find( "BeamDistanceRange" ), sr, owner, 0f, 0f );
+					var (maxColMin, maxColMax) = ReadRange( sp.Find( "MaxCollisions" ), sr, owner, 0f, 0f );
+					var (dampMin, dampMax) = ReadRangeVector( sp.Find( "DampingFactorRange" ), sr, owner, new UVec3( 1f, 1f, 1f ), new UVec3( 1f, 1f, 1f ) );
+					var (rotDampMin, rotDampMax) = ReadRangeVector( sp.Find( "RotationDampingFactorRange" ), sr, owner, new UVec3( 1f, 1f, 1f ), new UVec3( 1f, 1f, 1f ) );
 					var noise = sp.Find( "HighFrequencyNoiseRange" ) ?? sp.Find( "LowFrequencyNoiseRange" );
 					bool highFrequencyNoise = noise?.Name.Equals( "HighFrequencyNoiseRange", StringComparison.OrdinalIgnoreCase ) == true;
 					var (noiseMin, noiseMax) = ReadRangeVector( noise, sr, owner, default, default );
@@ -1618,7 +1631,18 @@ public static class UnrealLevel
 						BeamEndPoints = endPoints,
 						BeamNoisePoints = noise == null ? 0 : sp.GetInt( highFrequencyNoise ? "HighFrequencyPoints" : "LowFrequencyPoints", highFrequencyNoise ? 10 : 3 ),
 						BeamNoiseMin = noiseMin,
-						BeamNoiseMax = noiseMax
+						BeamNoiseMax = noiseMax,
+						UseDirectionAs = sp.GetInt( "UseDirectionAs", 0 ),
+						ProjectionNormal = sp.Find( "ProjectionNormal" )?.Vec3Value ?? new UVec3( 0f, 0f, 1f ),
+						UseCollision = sp.GetBool( "UseCollision" ),
+						UseMaxCollisions = sp.GetBool( "UseMaxCollisions" ),
+						MaxCollisionsMin = maxColMin,
+						MaxCollisionsMax = maxColMax,
+						DampingFactorMin = dampMin,
+						DampingFactorMax = dampMax,
+						DampRotation = sp.GetBool( "DampRotation" ),
+						RotationDampingFactorMin = rotDampMin,
+						RotationDampingFactorMax = rotDampMax
 					} );
 				}
 				catch ( Exception ex )

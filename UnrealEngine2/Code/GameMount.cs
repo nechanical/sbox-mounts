@@ -58,6 +58,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 	public static Texture FindNamedTexture( string name )
 		=> !string.IsNullOrEmpty( name ) && _namedTextures.TryGetValue( name, out var tex ) ? tex : null;
 	readonly ConcurrentDictionary<string, ResourceBuild<UnrealObjectRef[]>> _soundGroups = new( StringComparer.OrdinalIgnoreCase );
+	readonly ConcurrentDictionary<string, List<(SoundFile Sample, double Weight)>> _loopingSoundChoices = new( StringComparer.OrdinalIgnoreCase );
 	readonly ConcurrentDictionary<string, (float W, float H)> _textureSizeCache = new( StringComparer.OrdinalIgnoreCase );
 
 	// Registered virtual paths for canonical resource loading & cross-referencing
@@ -101,6 +102,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		_pendingSkyboxLevels.Clear();
 		_fallbackMaterial = null;
 		_soundGroups.Clear();
+		_loopingSoundChoices.Clear();
 		_textureSizeCache.Clear();
 		_packageFiles.Clear();
 		_textureMountPaths.Clear();
@@ -351,6 +353,50 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		}
 	}
 
+	internal void ReleaseMapResources( string mapRelPath )
+	{
+		if ( string.IsNullOrEmpty( mapRelPath ) ) return;
+
+		string keyPrefix = mapRelPath + "|";
+		string texAliasPrefix = $"ue2tex/{Ident}/{mapRelPath}/".ToLowerInvariant();
+		string cubeAliasPrefix = $"ue2cube/{Ident}/{mapRelPath}/".ToLowerInvariant();
+
+		static void RemoveByPrefix<T>( ConcurrentDictionary<string, T> cache, string prefix )
+		{
+			foreach ( var key in cache.Keys )
+			{
+				if ( key.StartsWith( prefix, StringComparison.OrdinalIgnoreCase ) )
+					cache.TryRemove( key, out _ );
+			}
+		}
+
+		RemoveByPrefix( _textureCache, keyPrefix );
+		RemoveByPrefix( _textureCache, cubeAliasPrefix );
+		RemoveByPrefix( _materialCache, keyPrefix );
+		RemoveByPrefix( _materialPassesCache, keyPrefix );
+		RemoveByPrefix( _soundCache, keyPrefix );
+		RemoveByPrefix( _soundGroups, keyPrefix );
+		RemoveByPrefix( _loopingSoundChoices, keyPrefix );
+		RemoveByPrefix( _textureSizeCache, keyPrefix );
+
+		lock ( _textureAliasLock )
+		{
+			List<string> toRemove = null;
+			foreach ( var entry in _ownedTextures )
+			{
+				if ( entry.Key.StartsWith( texAliasPrefix, StringComparison.OrdinalIgnoreCase )
+					|| entry.Key.StartsWith( cubeAliasPrefix, StringComparison.OrdinalIgnoreCase ) )
+				{
+					_namedTextures.TryRemove( entry );
+					toRemove ??= new List<string>();
+					toRemove.Add( entry.Key );
+				}
+			}
+			if ( toRemove != null )
+				foreach ( var k in toRemove ) _ownedTextures.Remove( k );
+		}
+	}
+
 	/// <summary>Loads a package into memory for a traversal without adding it to the header cache.</summary>
 	public UnrealPackage LoadPackageFull( string relPath, string packageName )
 		=> UnrealPackage.Read( packageName, ReadFileBytes( relPath ), relPath );
@@ -452,8 +498,10 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			}
 		}
 
-		// Fallback: context package only if class matches
-		if ( contextPkg != null )
+		// Fallback: context package only when the reference belongs to it (never hijack missing foreign imports)
+		if ( contextPkg != null
+			&& (string.IsNullOrEmpty( objRef.PackageName )
+				|| string.Equals( objRef.PackageName, contextPkg.PackageName, StringComparison.OrdinalIgnoreCase )) )
 		{
 			var local = contextPkg.FindExport( objRef.ObjectPath, expectedClass, classPredicate );
 			if ( local != null )
@@ -635,7 +683,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			if ( overrides.IsDefault && IsRegisteredPackage( pkg, "Textures", ".utx" ) && TryGetMaterialMountPath( material, out var path ) )
 			{
 				var loaded = Material.Load( path );
-				if ( loaded != null ) return loaded;
+				if ( loaded is { IsError: false } ) return loaded;
 			}
 			string name = $"ue2mat/{pkg.RelativePath ?? pkg.PackageName}/{exp.FullName}/{variant}".ToLowerInvariant();
 			return MaterialLoader.BuildMaterial( this, pkg, material, name, overrides );
@@ -647,17 +695,16 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		if ( !TryResolveObject( contextPkg, matRef, ".utx", out var pkg, out var exp, classPredicate: IsMaterialOrTextureClass ) )
 			return null;
 
-		var material = pkg.ResolveRef( exp.Index + 1 );
-		if ( !MaterialLoader.NeedsZWriteSplit( this, pkg, material, overrides.Translucent, overrides.Modulated ) )
-		{
-			var single = GetOrCreateMaterial( contextPkg, matRef, overrides );
-			return single != null ? new MaterialPasses( single ) : null;
-		}
-
 		overrides = overrides.Quantized;
 		string variant = overrides.Variant;
 		return GetOrBuild( _materialPassesCache, $"{ResourceKey( pkg, exp )}|{variant}", () =>
 		{
+			var material = pkg.ResolveRef( exp.Index + 1 );
+			if ( !MaterialLoader.NeedsZWriteSplit( this, pkg, material, overrides.Translucent, overrides.Modulated ) )
+			{
+				var single = GetOrCreateMaterial( pkg, material, overrides );
+				return single != null ? new MaterialPasses( single ) : null;
+			}
 			string name = $"ue2mat/{pkg.RelativePath ?? pkg.PackageName}/{exp.FullName}/{variant}".ToLowerInvariant();
 			return MaterialLoader.BuildMaterialPasses( this, pkg, material, name, overrides );
 		} );
@@ -704,7 +751,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			foreach ( var child in GetSoundGroupMembers( pkg, exp ) )
 			{
 				var sound = GetOrCreateSound( pkg, child, loop, depth + 1 );
-				if ( sound != null ) return sound;
+				if ( sound is { IsError: false } ) return sound;
 			}
 			return null;
 		}
@@ -712,7 +759,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		if ( exp.ClassName.Equals( "ProceduralSound", StringComparison.OrdinalIgnoreCase ) )
 		{
 			var direct = GetOrCreateSound( pkg, exp, loop );
-			if ( direct != null ) return direct;
+			if ( direct is { IsError: false } ) return direct;
 			var baseRef = UnrealSound.ReadBaseSoundRef( pkg, exp );
 			return !baseRef.IsNull ? GetOrCreateSound( pkg, baseRef, loop, depth + 1 ) : null;
 		}
@@ -729,7 +776,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 				&& TryGetSoundMountPath( pkg.ResolveRef( exp.Index + 1 ), loop, out var path ) )
 			{
 				var loaded = SoundFile.Load( path );
-				if ( loaded != null ) return loaded;
+				if ( loaded is { IsError: false } ) return loaded;
 			}
 			string name = $"ue2snd/{pkg.PackageName}/{exp.FullName}{(loop ? ".loop" : "")}".ToLowerInvariant();
 			return PackageSoundLoader.BuildSound( pkg, exp, name, loop );
@@ -739,7 +786,13 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 	internal List<(SoundFile Sample, double Weight)> GetLoopingSoundChoices( UnrealPackage pkg, UnrealObjectRef sound )
 	{
 		if ( !TryResolveObject( pkg, sound, ".uax", out var owner, out var exp, classPredicate: IsSoundClass ) ) return [];
-		return Collect( owner, exp, 0 );
+		string cacheKey = ResourceKey( owner, exp );
+		if ( _loopingSoundChoices.TryGetValue( cacheKey, out var cached ) )
+			return cached;
+
+		var built = Collect( owner, exp, 0 );
+		_loopingSoundChoices[cacheKey] = built;
+		return built;
 
 		List<(SoundFile Sample, double Weight)> Collect( UnrealPackage package, UnrealExport export, int depth )
 		{
@@ -757,7 +810,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			foreach ( var member in GetSoundGroupMembers( package, export ) )
 			{
 				if ( !TryResolveObject( package, member, ".uax", out var memberPackage, out var memberExport, classPredicate: IsSoundClass ) ) continue;
-				var reader = memberPackage.CreateExportReader( memberExport );
+				var reader = memberPackage.CreateExportReader( memberExport, maxBytes: 4096 );
 				float likelihood = memberPackage.ReadObjectHeader( reader, memberExport ).GetFloat( "Likelihood", 1f );
 				if ( !float.IsFinite( likelihood ) || likelihood <= 0f ) continue;
 
@@ -811,7 +864,11 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 	}
 
 	public Texture ResolveMaterialToTexture( UnrealPackage contextPkg, UnrealObjectRef nodeRef, int depth = 0 )
+		=> ResolveMaterialToTexture( contextPkg, nodeRef, out _, depth );
+
+	public Texture ResolveMaterialToTexture( UnrealPackage contextPkg, UnrealObjectRef nodeRef, out string textureKey, int depth = 0 )
 	{
+		textureKey = null;
 		if ( nodeRef.IsNull || depth > 8 )
 			return null;
 
@@ -821,7 +878,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 
 		if ( IsTextureClass( exp.ClassName ) )
 		{
-			var direct = GetOrCreateTexture( pkg, pkg.ResolveRef( exp.Index + 1 ) );
+			var direct = GetOrCreateTexture( pkg, pkg.ResolveRef( exp.Index + 1 ), out textureKey );
 			if ( direct != null || exp.ClassName.Equals( "Texture", StringComparison.OrdinalIgnoreCase ) )
 				return direct;
 		}
@@ -829,11 +886,11 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		var info = UnrealTexture.ReadMaterial( pkg, exp );
 		if ( !info.DiffuseRef.IsNull )
 		{
-			var t = ResolveMaterialToTexture( pkg, info.DiffuseRef, depth + 1 );
+			var t = ResolveMaterialToTexture( pkg, info.DiffuseRef, out textureKey, depth + 1 );
 			if ( t != null ) return t;
 		}
 		if ( !info.FallbackRef.IsNull )
-			return ResolveMaterialToTexture( pkg, info.FallbackRef, depth + 1 );
+			return ResolveMaterialToTexture( pkg, info.FallbackRef, out textureKey, depth + 1 );
 
 		return null;
 	}

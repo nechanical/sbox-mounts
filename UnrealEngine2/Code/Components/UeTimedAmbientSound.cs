@@ -10,14 +10,16 @@ public sealed class UeTimedAmbientSound : Component
 	TimeUntil nextSound;
 	readonly List<SoundHandle> handles = new();
 
-	void Schedule() => nextSound = MathF.Max( 0.01f, Interval + Random.Shared.Float( -Variance, Variance ) );
+	void Schedule() => nextSound = Interval > 0f
+		? MathF.Max( 0.1f, Interval + Random.Shared.Float( -Variance, Variance ) )
+		: float.PositiveInfinity;
 
 	protected override void OnEnabled() => Schedule();
 
 	protected override void OnUpdate()
 	{
 		handles.RemoveAll( h => h.Finished );
-		if ( nextSound > 0 || Sample == null || Application.IsDedicatedServer ) return;
+		if ( Interval <= 0f || nextSound > 0 || Sample == null || Application.IsDedicatedServer ) return;
 		Schedule();
 		if ( GameObject.PlaySound( Sample, LocalOffset ) is { } handle ) handles.Add( handle );
 	}

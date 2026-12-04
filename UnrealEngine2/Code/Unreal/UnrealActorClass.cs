@@ -34,7 +34,7 @@ internal sealed record UnrealActorClass( string Kind, UnrealActorSpec Spec, Unre
 		for ( int depth = 0; !type.IsNull && depth < 64; depth++ )
 		{
 			if ( kind == null && table.Contains( type.ObjectName ) ) kind = type.ObjectName;
-			var cls = resolveClass?.Invoke( type ) ?? default;
+			var cls = resolveClass?.Invoke( type ) ?? (type.LocalExport != null ? type : default);
 			if ( cls.LocalExport != null && cls.OwnerPackage != null )
 			{
 				if ( !templates.TryGetValue( cls.LocalExport, out var properties ) )
@@ -85,20 +85,35 @@ internal sealed record UnrealActorClass( string Kind, UnrealActorSpec Spec, Unre
 	}
 
 	// A KF UClass has variable-length UnrealScript bytecode before its UState and UClass headers.
-	// The class state has no label table. Prefer an all-ones IgnoreMask, then accept other masks (for
-	// class-scope ignores) only after the same dependency/name table and exact property-end checks.
+	// Prefer an all-ones IgnoreMask with empty label table (0xFFFF), then allow non-empty label tables
+	// (with all-ones IgnoreMask), then non-default IgnoreMasks with 0xFFFF — all gated by exact table and EOF checks.
 	static List<UnrealProperty> ReadDefaults( UnrealPackage pkg, UnrealExport exp )
 	{
 		if ( exp.SerialSize <= 0 ) return new();
 		var r = pkg.CreateExportReader( exp );
 		if ( r.Length < 40 ) return new();
-		return Scan( requireIgnoreMask: true ) ?? Scan( requireIgnoreMask: false ) ?? new();
+		return Scan( requireIgnoreMask: true, requireEmptyLabels: true )
+			?? Scan( requireIgnoreMask: true, requireEmptyLabels: false )
+			?? Scan( requireIgnoreMask: false, requireEmptyLabels: true )
+			?? new();
 
-		List<UnrealProperty> Scan( bool requireIgnoreMask )
+		static void StampSource( List<UnrealProperty> list, UnrealPackage sourcePkg, UnrealExport sourceExp )
+		{
+			if ( list == null ) return;
+			foreach ( var p in list )
+			{
+				p.SourcePackage = sourcePkg;
+				p.SourceExport = sourceExp;
+				if ( p.StructProperties != null )
+					StampSource( p.StructProperties, sourcePkg, sourceExp );
+			}
+		}
+
+		List<UnrealProperty> Scan( bool requireIgnoreMask, bool requireEmptyLabels )
 		{
 			for ( int i = r.Start + 8; i <= r.End - 32; i++ )
 			{
-				if ( r.Buffer[i] != 0xff || r.Buffer[i + 1] != 0xff ) continue;
+				if ( requireEmptyLabels && (r.Buffer[i] != 0xff || r.Buffer[i + 1] != 0xff) ) continue;
 				if ( requireIgnoreMask )
 				{
 					r.Seek( i - 8 );
@@ -118,7 +133,7 @@ internal sealed record UnrealActorClass( string Kind, UnrealActorSpec Spec, Unre
 					for ( int d = 0; d < hidden; d++ ) _ = r.ReadCompactIndex();
 					var props = UnrealProperties.ReadProperties( r, pkg, r.End, out var terminated );
 					if ( !terminated || r.Position != r.End ) continue;
-					foreach ( var p in props ) { p.SourcePackage = pkg; p.SourceExport = exp; }
+					StampSource( props, pkg, exp );
 					return props;
 				}
 				catch ( IOException ) { }

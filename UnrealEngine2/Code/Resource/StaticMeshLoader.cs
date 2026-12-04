@@ -73,6 +73,8 @@ public sealed class StaticMeshLoader( string packageRelPath, string packageName,
 		var uv0 = sm.UvChannels.Length > 0 ? sm.UvChannels[0] : null;
 		var allVerts = new UeStaticVertex[sm.Vertices.Length];
 		bool useInstanceColors = instanceColors != null && instanceColors.Length == sm.Vertices.Length;
+		if ( overrides.VertexLighting && !useInstanceColors )
+			overrides = overrides with { VertexLighting = false };
 
 		for ( int i = 0; i < sm.Vertices.Length; i++ )
 		{

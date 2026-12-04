@@ -56,7 +56,8 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 	}
 
 	public static Model BuildModel( UnrealEngine2Mount host, UnrealPackage pkg, UnrealExport export, string modelName,
-		UnrealObjectRef[] skinOverrides = null, UnrealPackage skinOwnerPkg = null, UnrealSkeletalMeshData preloaded = null )
+		UnrealObjectRef[] skinOverrides = null, UnrealPackage skinOwnerPkg = null, UnrealSkeletalMeshData preloaded = null,
+		MaterialOverrides overrides = default )
 	{
 		var skm = preloaded ?? UnrealSkeletalMesh.ReadMesh( pkg, export );
 		if ( skm.Points.Length == 0 || skm.Wedges.Length == 0 || skm.Faces.Length == 0 )
@@ -105,7 +106,7 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 			builder.AddBone( reference, Vector3.Zero, Rotation.Identity );
 			skinning = new NonuniformSkinning( modelName, import, worldRefTransforms );
 		}
-		var (sboxPoints, primaryBones, traceIndices) = BuildLod( 0, skm.Lods[0], host, pkg, skm, builder, import, negativeScaleDet, skinning, skinOverrides, skinOwnerPkg );
+		var (sboxPoints, primaryBones, traceIndices) = BuildLod( 0, skm.Lods[0], host, pkg, skm, builder, import, negativeScaleDet, skinning, skinOverrides, skinOwnerPkg, overrides );
 		// UE2 stores relative display factors. Scale the model's diameter by their
 		// reciprocals to supply switch distances to the s&box builder.
 		float diameter = MathF.Max( 1f, 2 * skm.BoundingSphere.Radius * UnrealMath.UnitScale );
@@ -118,7 +119,7 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 			if ( factor <= 0f ) break; // the preceding tier has no farther transition
 			distance = MathF.Max( distance + 0.01f, diameter / factor );
 			builder.WithLodDistance( level, distance );
-			BuildLod( level, skm.Lods[level], host, pkg, skm, builder, import, negativeScaleDet, skinning, skinOverrides, skinOwnerPkg );
+			BuildLod( level, skm.Lods[level], host, pkg, skm, builder, import, negativeScaleDet, skinning, skinOverrides, skinOwnerPkg, overrides );
 		}
 
 		// ModelBuilder initializes eight finite switch distances, even for absent meshes.
@@ -170,7 +171,7 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 
 	static (Vector3[] Points, int[] PrimaryBones, List<int> TraceIndices) BuildLod( int level, SkelLod lod, UnrealEngine2Mount host,
 		UnrealPackage pkg, UnrealSkeletalMeshData skm, ModelBuilder builder, MeshImport import, bool negativeScaleDet, NonuniformSkinning skinning,
-		UnrealObjectRef[] skinOverrides, UnrealPackage skinOwnerPkg )
+		UnrealObjectRef[] skinOverrides, UnrealPackage skinOwnerPkg, MaterialOverrides overrides )
 	{
 		int numPoints = lod.Points.Length;
 		int numWedges = lod.Wedges.Length;
@@ -232,7 +233,7 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 				matRef = skinOverrides[matIdx];
 				materialOwner = matRef.OwnerPackage ?? skinOwnerPkg ?? pkg;
 			}
-			var passes = host.GetOrCreateMaterialPasses( materialOwner, matRef );
+			var passes = host.GetOrCreateMaterialPasses( materialOwner, matRef, overrides );
 			var mat = passes?.Primary ?? host.GetFallbackMaterial();
 			if ( skinning != null ) mat = skinning.Apply( mat );
 
@@ -337,6 +338,7 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 			variant.Set( "g_vUeSkelRotation", new Vector4( q.x, q.y, q.z, q.w ) );
 			variant.Set( "g_nUeSkelReference", (int)referenceBone );
 			variant.Set( "g_tUeSkelPivots", pivots );
+			MaterialLoader.TrackOwnedTexture( variant, pivots );
 			variants.Add( original, variant );
 			return variant;
 		}
@@ -638,9 +640,13 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 	sealed class AnimationImporter( UnrealEngine2Mount host, ModelBuilder builder, Dictionary<string, int> meshBoneByName,
 		SkelBone[] bones, Rotation[] refRotations, MeshImport import, bool hasScaleReference, List<SocketPivot> socketPivots )
 	{
+		const int MaxSequenceFrames = 8192;
+		const long MaxModelBoneFrames = 8_000_000;
+
 		public UeAnimEventsData Metadata { get; } = new();
 		readonly HashSet<string> usedNames = new( StringComparer.OrdinalIgnoreCase );
 		readonly Dictionary<UnrealObjectRef, string[]> soundPaths = new();
+		long importedBoneFrames;
 
 		public void Import( UnrealPackage animPkg, UnrealExport animExp, bool primary )
 		{
@@ -667,8 +673,15 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 			{
 				var seq = animData.Sequences[s];
 				var move = animData.Moves[s];
-				if ( string.IsNullOrWhiteSpace( seq.Name ) || seq.NumFrames <= 0 )
+				if ( string.IsNullOrWhiteSpace( seq.Name ) || seq.NumFrames <= 0 || seq.NumFrames > MaxSequenceFrames )
 					continue;
+				long sequenceBoneFrames = (long)seq.NumFrames * numMeshBones;
+				if ( importedBoneFrames + sequenceBoneFrames > MaxModelBoneFrames )
+				{
+					Log.Warning( $"Skipping remaining animation sequences in {source}: model bone-frame budget ({MaxModelBoneFrames}) exceeded at {seq.Name}." );
+					break;
+				}
+				importedBoneFrames += sequenceBoneFrames;
 
 				string animName = seq.Name;
 				if ( !usedNames.Add( animName ) )

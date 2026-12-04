@@ -11,7 +11,7 @@ public sealed partial class MapLoader
 	readonly record struct ProjectorBspFace( Vector3[] Vertices, Vector3 Normal, BBox Bounds, bool Unlit );
 
 	void BuildProjectors( UnrealPackage pkg, List<UnrealProjectorActor> projectors, UnrealSkyZone sky, UnrealBspModel bsp,
-		List<ProjectorTerrain> terrains, List<ProjectorMesh> meshes )
+		List<ProjectorTerrain> terrains, List<ProjectorMesh> meshes, Dictionary<(string, int), UnrealStaticMeshData> parsedStaticMeshes = null )
 	{
 		if ( projectors.Count == 0 ) return;
 
@@ -68,10 +68,20 @@ public sealed partial class MapLoader
 					component.TexturePath = texturePath;
 					_generatedTextures.Add( texture );
 				}
-				else if ( string.IsNullOrEmpty( component.MaterialPath ) && Host.ResolveMaterialToTexture( pkg, source ) is { } diffuse )
+				else if ( string.IsNullOrEmpty( component.MaterialPath ) )
 				{
-					component.EmbeddedTexture = diffuse;
-					_generatedTextures.Add( diffuse );
+					if ( Host.GetOrCreateMaterial( pkg, source ) is { IsError: false } embeddedMat )
+					{
+						component.EmbeddedMaterial = embeddedMat;
+						_generatedMaterials.Add( embeddedMat );
+					}
+					if ( Host.ResolveMaterialToTexture( pkg, source, out var diffuseKey ) is { } diffuse )
+					{
+						component.EmbeddedTexture = diffuse;
+						if ( component.EmbeddedMaterial == null && !string.IsNullOrEmpty( diffuseKey ) )
+							component.TexturePath = diffuseKey;
+						_generatedTextures.Add( diffuse );
+					}
 				}
 
 				var volume = new UeProjectorVolume( go.WorldTransform, component.ProjectedSize, projector.Fov, component.MaxTraceDistance );
@@ -119,8 +129,15 @@ public sealed partial class MapLoader
 						{
 							try
 							{
-								data = Host.TryResolveObject( pkg, reference, ".usx", out var owner, out var export, expectedClass: "StaticMesh" )
-									? UnrealStaticMesh.Read( owner, export ) : null;
+								if ( Host.TryResolveObject( pkg, reference, ".usx", out var owner, out var export, expectedClass: "StaticMesh" ) )
+								{
+									var meshKey = (owner.RelativePath ?? owner.PackageName, export.Index);
+									if ( parsedStaticMeshes == null || !parsedStaticMeshes.TryGetValue( meshKey, out data ) )
+									{
+										data = UnrealStaticMesh.Read( owner, export );
+										if ( parsedStaticMeshes != null ) parsedStaticMeshes[meshKey] = data;
+									}
+								}
 							}
 							catch ( Exception ex )
 							{

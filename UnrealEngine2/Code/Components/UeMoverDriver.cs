@@ -9,12 +9,19 @@ public sealed partial class UeMover
 	Vector3 _startOffset;
 	Angles _startAngles;
 	float _progress;
+	float _activeMoveDuration;
 	bool _moving;
+	int _loopDirection = 1;
 	float _returnAt = float.PositiveInfinity;
 	SoundHandle _activeSound;
 
-	int KeyCount => KeyPositions == null ? 0 : Math.Clamp( NumKeys > 0 ? Math.Min( NumKeys, KeyPositions.Count ) : KeyPositions.Count, 0, KeyPositions.Count );
+	int KeyCount => KeyPositions == null || KeyPositions.Count == 0
+		? 0
+		: Math.Clamp( Math.Max( NumKeys > 0 ? NumKeys : KeyPositions.Count, InitialKey + 1 ), 0, KeyPositions.Count );
 	int HomeKey => KeyPositions == null || KeyPositions.Count == 0 ? 0 : Math.Clamp( InitialKey, 0, KeyPositions.Count - 1 );
+	bool IsConstantLoop => string.Equals( InitialState, "ConstantLoop", StringComparison.OrdinalIgnoreCase );
+	bool IsToggleState => string.Equals( InitialState, "TriggerToggle", StringComparison.OrdinalIgnoreCase )
+		|| string.Equals( InitialState, "Elevator", StringComparison.OrdinalIgnoreCase );
 
 	protected override void OnStart()
 	{
@@ -22,8 +29,11 @@ public sealed partial class UeMover
 		_currentKey = HomeKey;
 		_targetKey = _currentKey;
 		_moving = false;
+		_loopDirection = 1;
 		_returnAt = float.PositiveInfinity;
 		ApplyKeyPose( _currentKey );
+		if ( IsConstantLoop && KeyCount > 1 )
+			MoveToKey( (_currentKey + 1) % KeyCount );
 	}
 
 	protected override void OnDisabled() => StopActiveSound();
@@ -33,10 +43,29 @@ public sealed partial class UeMover
 	{
 		StopActiveSound();
 		_moving = false;
+		_loopDirection = 1;
 		_returnAt = float.PositiveInfinity;
 		_currentKey = HomeKey;
 		_targetKey = _currentKey;
 		ApplyKeyPose( _currentKey );
+		if ( AutoDrive && IsConstantLoop && KeyCount > 1 )
+			MoveToKey( (_currentKey + 1) % KeyCount );
+	}
+
+	public void GoToFloor( int floorKey )
+	{
+		if ( KeyPositions == null || KeyPositions.Count == 0 ) return;
+		floorKey = Math.Clamp( floorKey, 0, KeyPositions.Count - 1 );
+		if ( !_moving && _currentKey == floorKey ) return;
+
+		float duration = MoveTime;
+		if ( ElevatorMoveSpeed > 1e-4f )
+		{
+			var targetPos = BasePosition + KeyPositions[floorKey];
+			float dist = (targetPos - LocalPosition).Length;
+			duration = MathF.Max( dist / (ElevatorMoveSpeed * UnrealMath.UnitScale), 0.1f );
+		}
+		MoveToKey( floorKey, duration );
 	}
 
 	public void Trigger()
@@ -63,10 +92,15 @@ public sealed partial class UeMover
 			next = home;
 		}
 
-		MoveToKey( next );
+		if ( ElevatorMoveSpeed > 1e-4f && string.Equals( InitialState, "Elevator", StringComparison.OrdinalIgnoreCase ) )
+			GoToFloor( next );
+		else
+			MoveToKey( next );
 	}
 
-	public void MoveToKey( int targetKey )
+	public void MoveToKey( int targetKey ) => MoveToKey( targetKey, MoveTime );
+
+	void MoveToKey( int targetKey, float duration )
 	{
 		if ( KeyPositions == null || KeyPositions.Count == 0 ) return;
 		targetKey = Math.Clamp( targetKey, 0, KeyPositions.Count - 1 );
@@ -78,6 +112,7 @@ public sealed partial class UeMover
 			: KeyAnglesAt( _currentKey );
 		_targetKey = targetKey;
 		_progress = 0f;
+		_activeMoveDuration = duration;
 		_moving = true;
 		_returnAt = float.PositiveInfinity;
 
@@ -85,7 +120,7 @@ public sealed partial class UeMover
 		bool opening = targetKey != HomeKey;
 		_activeSound = PlayMoverSound( opening ? OpeningSound : ClosingSound );
 
-		if ( MoveTime <= 1e-4f )
+		if ( duration <= 1e-4f )
 			Arrive();
 	}
 
@@ -103,14 +138,14 @@ public sealed partial class UeMover
 			return;
 		}
 
-		float duration = MathF.Max( 1e-4f, MoveTime );
+		float duration = MathF.Max( 1e-4f, _activeMoveDuration > 0f ? _activeMoveDuration : MoveTime );
 		_progress = MathF.Min( 1f, _progress + Time.Delta / duration );
 		float s = SmoothStep( _progress );
 
 		var targetOffset = KeyPositions[_targetKey];
 		var targetAngles = KeyAnglesAt( _targetKey );
 		LocalPosition = BasePosition + Vector3.Lerp( _startOffset, targetOffset, s );
-		LocalRotation = (BaseAngles + Angles.Lerp( _startAngles, targetAngles, s )).ToRotation();
+		LocalRotation = (BaseAngles + InterpolateAngles( _startAngles, targetAngles, s )).ToRotation();
 
 		if ( _activeSound.IsValid() )
 			_activeSound.Position = WorldPosition;
@@ -126,10 +161,29 @@ public sealed partial class UeMover
 		ApplyKeyPose( _currentKey );
 		StopActiveSound();
 
+		int count = KeyCount;
+		if ( AutoDrive && IsConstantLoop && count > 1 )
+		{
+			int next;
+			if ( OscillatingLoop )
+			{
+				if ( _currentKey <= 0 ) _loopDirection = 1;
+				else if ( _currentKey >= count - 1 ) _loopDirection = -1;
+				next = Math.Clamp( _currentKey + _loopDirection, 0, count - 1 );
+			}
+			else
+			{
+				next = (_currentKey + 1) % count;
+			}
+			if ( next != _currentKey )
+				MoveToKey( next );
+			return;
+		}
+
 		bool atHome = _currentKey == HomeKey;
 		PlayMoverSound( atHome ? ClosedSound : OpenedSound );
 
-		if ( !atHome && StayOpenTime > 0f )
+		if ( !IsToggleState && !atHome && StayOpenTime > 0f )
 			_returnAt = Time.Now + StayOpenTime;
 	}
 
@@ -143,8 +197,16 @@ public sealed partial class UeMover
 	Angles KeyAnglesAt( int key )
 		=> KeyRotations != null && key >= 0 && key < KeyRotations.Count ? KeyRotations[key] : default;
 
+	internal Angles InterpolateAngles( Angles from, Angles to, float t )
+		=> UseShortestRotation
+			? Angles.Lerp( from, to, t )
+			: new Angles(
+				from.pitch + (to.pitch - from.pitch) * t,
+				from.yaw + (to.yaw - from.yaw) * t,
+				from.roll + (to.roll - from.roll) * t );
+
 	Angles CurrentInterpolatedAngles()
-		=> Angles.Lerp( _startAngles, KeyAnglesAt( _targetKey ), SmoothStep( _progress ) );
+		=> InterpolateAngles( _startAngles, KeyAnglesAt( _targetKey ), SmoothStep( _progress ) );
 
 	static int OpenKey( int home, int count ) => home == 0 ? 1 : (home + 1) % count;
 	static float SmoothStep( float t ) => t * t * (3f - 2f * t);

@@ -26,6 +26,8 @@ public sealed partial class UeEmitter
 		public bool BeamFixedTarget;
 		public Vector3 BeamTarget;
 		public Vector3[] BeamNoise;
+		public int Collisions;
+		public int MaxCollisions;
 	}
 
 	sealed class SubRuntime
@@ -266,6 +268,7 @@ public sealed partial class UeEmitter
 
 		var cam = Scene?.Camera;
 		bool culled = false;
+		bool frozen = false;
 		_distanceCap = MaxSimulatedParticles;
 		if ( cam != null )
 		{
@@ -274,6 +277,11 @@ public sealed partial class UeEmitter
 			{
 				float maxDist = CullDistance * UnrealMath.UnitScale;
 				culled = distSq > maxDist * maxDist;
+			}
+			else
+			{
+				float freezeDist = MathF.Max( MinDensityDistance * 2f, _boundsRadius * 2f );
+				frozen = _warmedUp && distSq > freezeDist * freezeDist;
 			}
 			if ( !culled && distSq > FullDensityDistance * FullDensityDistance )
 			{
@@ -294,6 +302,7 @@ public sealed partial class UeEmitter
 			}
 			return;
 		}
+		if ( frozen ) return;
 
 		var origin = WorldPosition;
 		var rot = WorldRotation;
@@ -307,10 +316,14 @@ public sealed partial class UeEmitter
 			_warmedUp = true;
 			foreach ( var rt in _runtimes )
 			{
-				float warmup = Math.Clamp( rt.Def.RelativeWarmupTime * rt.Def.LifetimeMax, 0f, 20f );
-				float step = 1f / Math.Clamp( rt.Def.WarmupTicksPerSecond > 0f ? rt.Def.WarmupTicksPerSecond : 30f, 10f, 120f );
-				for ( float remaining = warmup; remaining > 0f; remaining -= step )
-					Step( rt, MathF.Min( step, remaining ), origin, rot, Vector3.Zero );
+				float maxLife = MathF.Max( rt.Def.LifetimeMin, rt.Def.LifetimeMax );
+				float warmup = Math.Clamp( rt.Def.RelativeWarmupTime * maxLife, 0f, 20f );
+				if ( warmup <= 0f ) continue;
+				float ticks = Math.Clamp( rt.Def.WarmupTicksPerSecond > 0f ? rt.Def.WarmupTicksPerSecond : 30f, 10f, 120f );
+				int steps = Math.Clamp( (int)MathF.Ceiling( warmup * ticks ), 1, 60 );
+				float step = warmup / steps;
+				for ( int s = 0; s < steps; s++ )
+					Step( rt, step, origin, rot, Vector3.Zero, allowCollision: false );
 			}
 		}
 
@@ -335,7 +348,7 @@ public sealed partial class UeEmitter
 		}
 	}
 
-	void Step( SubRuntime rt, float dt, Vector3 origin, Rotation rot, Vector3 movement )
+	void Step( SubRuntime rt, float dt, Vector3 origin, Rotation rot, Vector3 movement, bool allowCollision = true )
 	{
 		if ( rt.InitialDelay > 0f )
 		{
@@ -352,6 +365,7 @@ public sealed partial class UeEmitter
 		int activeCap = Math.Min( arr.Length, Math.Max( 1, _distanceCap ) );
 		bool initial = rt.InitialSpawnsRemaining > 0;
 		bool replaceOnDeath = !initial && rt.RecurringRate <= 0f && def.RespawnDeadParticles;
+		bool checkCollision = allowCollision && def.UseCollision && Scene != null;
 		int alive = 0;
 
 		for ( int i = 0; i < arr.Length; i++ )
@@ -369,14 +383,45 @@ public sealed partial class UeEmitter
 			}
 			else
 			{
+				var oldPos = particle.Pos;
 				particle.Pos += particle.Vel * dt + accel * (0.5f * dt * dt);
 				particle.Vel += accel * dt;
-				if ( rt.Model != null )
+				if ( checkCollision && (particle.Pos - oldPos).LengthSquared > 1e-4f )
 				{
-					particle.SpinAngle3D += particle.SpinRate3D * dt;
-					particle.SpinAngle = particle.SpinAngle3D.x;
+					var tr = Scene.Trace.Ray( oldPos, particle.Pos ).ForUnrealLine().Run();
+					if ( tr.Hit )
+					{
+						particle.Collisions++;
+						if ( def.UseMaxCollisions && particle.MaxCollisions > 0 && particle.Collisions >= particle.MaxCollisions )
+						{
+							if ( replaceOnDeath && alive < activeCap )
+								SpawnParticle( rt, ref particle, origin, rot, 0f );
+							else
+								particle.Alive = false;
+						}
+						else
+						{
+							particle.Pos = tr.EndPosition + tr.Normal * 0.5f;
+							var reflected = particle.Vel - 2f * Vector3.Dot( particle.Vel, tr.Normal ) * tr.Normal;
+							particle.Vel = reflected * RandVector( def.DampingFactorMin, def.DampingFactorMax );
+							if ( def.DampRotation )
+							{
+								var rotDamp = RandVector( def.RotationDampingFactorMin, def.RotationDampingFactorMax );
+								particle.SpinRate *= rotDamp.x;
+								particle.SpinRate3D *= rotDamp;
+							}
+						}
+					}
 				}
-				else particle.SpinAngle += particle.SpinRate * dt;
+				if ( particle.Alive )
+				{
+					if ( rt.Model != null )
+					{
+						particle.SpinAngle3D += particle.SpinRate3D * dt;
+						particle.SpinAngle = particle.SpinAngle3D.x;
+					}
+					else particle.SpinAngle += particle.SpinRate * dt;
+				}
 			}
 			if ( particle.Alive ) alive++;
 		}
@@ -476,6 +521,10 @@ public sealed partial class UeEmitter
 		}
 		p.Tile = tile;
 		p.NextTile = nextTile;
+		p.Collisions = 0;
+		p.MaxCollisions = def.UseMaxCollisions
+			? Math.Max( 1, (int)MathF.Round( RandRange( def.MaxCollisionsMin, def.MaxCollisionsMax ) ) )
+			: 0;
 		rt.TotalSpawns++;
 		if ( rt.IsBeam ) InitBeam( rt, ref p, rot, startVelocity, sy );
 	}
@@ -594,6 +643,7 @@ public sealed partial class UeEmitter
 		var camRot = Graphics.CameraRotation;
 		var camRight = camRot.Right;
 		var camUp = camRot.Up;
+		var actorRot = WorldRotation;
 
 		for ( int r = 0; r < _runtimes.Count; r++ )
 		{
@@ -633,18 +683,23 @@ public sealed partial class UeEmitter
 					continue;
 				}
 
+				Vector3 basisRight, basisUp;
+				ComputeSpriteBasis( def, rt.IsRelative, actorRot, p.Vel, camRot, camRight, camUp, out basisRight, out basisUp );
+				if ( def.UseDirectionAs == 7 && p.Vel.LengthSquared > 1e-4f )
+					halfH *= Math.Clamp( p.Vel.Length * 0.02f, 0.25f, 8f );
+
 				Vector3 rightVec, upVec;
 				if ( def.SpinParticles && MathF.Abs( p.SpinAngle ) > 1e-4f )
 				{
 					float c = MathF.Cos( p.SpinAngle );
 					float s = MathF.Sin( p.SpinAngle );
-					rightVec = (camRight * c + camUp * s) * halfW;
-					upVec = (-camRight * s + camUp * c) * halfH;
+					rightVec = (basisRight * c + basisUp * s) * halfW;
+					upVec = (-basisRight * s + basisUp * c) * halfH;
 				}
 				else
 				{
-					rightVec = camRight * halfW;
-					upVec = camUp * halfH;
+					rightVec = basisRight * halfW;
+					upVec = basisUp * halfH;
 				}
 
 				int tileA = p.Tile;
@@ -701,6 +756,93 @@ public sealed partial class UeEmitter
 
 			if ( _verts.Count > 0 )
 				Graphics.Draw( _verts, _verts.Count, mat, rt.Attributes, Graphics.PrimitiveType.Triangles );
+		}
+	}
+
+	static void ComputeSpriteBasis( UeSubEmitter def, bool isRelative, Rotation actorRot, Vector3 vel,
+		Rotation camRot, Vector3 camRight, Vector3 camUp, out Vector3 right, out Vector3 up )
+	{
+		int mode = def.UseDirectionAs;
+		if ( mode == 0 )
+		{
+			right = camRight;
+			up = camUp;
+			return;
+		}
+
+		Vector3 projNormal = def.ProjectionNormal.LengthSquared > 1e-4f ? def.ProjectionNormal.Normal : Vector3.Up;
+		if ( isRelative ) projNormal = (actorRot * projNormal).Normal;
+
+		Vector3 dir = vel.LengthSquared > 1e-4f ? vel.Normal : Vector3.Up;
+		var camForward = camRot.Forward;
+
+		switch ( mode )
+		{
+			case 1: // PTDU_Up
+			case 7: // PTDU_Scale
+			{
+				up = dir;
+				var r = Vector3.Cross( camForward, up );
+				right = r.LengthSquared > 1e-4f ? r.Normal : camRight;
+				return;
+			}
+			case 2: // PTDU_Right
+			{
+				right = dir;
+				var u = Vector3.Cross( right, camForward );
+				up = u.LengthSquared > 1e-4f ? u.Normal : camUp;
+				return;
+			}
+			case 3: // PTDU_Forward
+			{
+				var refAxis = MathF.Abs( dir.z ) < 0.99f ? Vector3.Up : Vector3.Forward;
+				right = Vector3.Cross( dir, refAxis ).Normal;
+				up = Vector3.Cross( right, dir ).Normal;
+				return;
+			}
+			case 4: // PTDU_Normal
+			{
+				var refAxis = MathF.Abs( projNormal.z ) < 0.99f ? Vector3.Up : Vector3.Forward;
+				right = Vector3.Cross( refAxis, projNormal ).Normal;
+				up = Vector3.Cross( projNormal, right ).Normal;
+				return;
+			}
+			case 5: // PTDU_UpAndNormal
+			{
+				var projected = dir - projNormal * Vector3.Dot( dir, projNormal );
+				if ( projected.LengthSquared > 1e-4f )
+				{
+					up = projected.Normal;
+					right = Vector3.Cross( up, projNormal ).Normal;
+				}
+				else
+				{
+					var refAxis = MathF.Abs( projNormal.z ) < 0.99f ? Vector3.Up : Vector3.Forward;
+					right = Vector3.Cross( refAxis, projNormal ).Normal;
+					up = Vector3.Cross( projNormal, right ).Normal;
+				}
+				return;
+			}
+			case 6: // PTDU_RightAndNormal
+			{
+				var projected = dir - projNormal * Vector3.Dot( dir, projNormal );
+				if ( projected.LengthSquared > 1e-4f )
+				{
+					right = projected.Normal;
+					up = Vector3.Cross( projNormal, right ).Normal;
+				}
+				else
+				{
+					var refAxis = MathF.Abs( projNormal.z ) < 0.99f ? Vector3.Up : Vector3.Forward;
+					right = Vector3.Cross( refAxis, projNormal ).Normal;
+					up = Vector3.Cross( projNormal, right ).Normal;
+				}
+				return;
+			}
+			default:
+				right = camRight;
+				up = camUp;
+				return;
 		}
 	}
 

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using UnrealEngine2.Unreal;
 
 namespace UnrealEngine2;
@@ -60,10 +61,42 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 		public override TextureInput FirstTexture => Timeline.Frames[0]?.FirstTexture;
 	}
 
+	static readonly ConditionalWeakTable<Material, List<Texture>> _ownedTextures = new();
+	static readonly ConditionalWeakTable<Material, ProjectorMaterialBinding> _projectorBindings = new();
+
+	internal sealed class ProjectorMaterialBinding
+	{
+		public Texture Color;
+		public Texture Color2;
+		public Texture Mask;
+		public Texture Opacity;
+		public Texture UvTransforms;
+		public Texture GraphData;
+		public int GraphRoot;
+		public Vector4 CombineOps = new( -1, 0, 0, 1 );
+		public Vector4 TintColor = Vector4.One;
+		public int ClampMode;
+		public bool HasOpacityMap;
+		public bool HasUvTransform;
+		public bool IsGraph;
+	}
+
+	internal static ProjectorMaterialBinding GetProjectorBinding( Material mat )
+		=> mat != null && _projectorBindings.TryGetValue( mat, out var binding ) ? binding : null;
+
+	internal static void TrackOwnedTexture( Material mat, Texture texture )
+	{
+		if ( mat == null || texture == null ) return;
+		var list = _ownedTextures.GetOrCreateValue( mat );
+		list.Add( texture );
+	}
+
 	sealed record ColorInput( MaterialInput Input, MaterialInput Opacity, Vector4 Tint ) : MaterialInput
 	{
 		public override TextureInput FirstTexture => Input?.FirstTexture;
 	}
+
+	sealed record FadeColorInput( Vector4 Color1, Vector4 Color2, float Period, float Phase, bool Sinusoidal ) : MaterialInput;
 
 	sealed record ResolvedMaterialState
 	{
@@ -83,6 +116,8 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 		public bool HasExplicitBlendMode;
 		public bool ZWrite;
 		public bool HasExplicitZWrite;
+		public bool ZTest = true;
+		public bool HasExplicitZTest;
 
 		public bool HasDiffuse => Diffuse != null || (SelfIllumination == null && Specular == null);
 	}
@@ -125,22 +160,51 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 			transforms[slot] = new Vector4( firstRow, transforms.Count, 0, 0 );
 		}
 
+		var colorTex = (combiner?.First ?? state.Diffuse)?.FirstTexture?.Texture ?? (state.HasDiffuse ? Texture.White : Texture.Black);
+		var color2Tex = combiner?.Second?.FirstTexture?.Texture ?? Texture.White;
+		var maskTex = combiner?.Mask?.FirstTexture?.Texture ?? Texture.White;
+		var opacityTex = state.Opacity?.FirstTexture?.Texture ?? Texture.White;
+		var combineOps = combiner?.Operations ?? new Vector4( -1, 0, 0, 1 );
+		var tintColor = new Vector4( state.Tint.r, state.Tint.g, state.Tint.b, state.Tint.a );
+
 		Bind( 0, "g_tColor", combiner?.First ?? state.Diffuse, state.HasDiffuse ? Texture.White : Texture.Black );
 		Bind( 1, "g_tColor2", combiner?.Second, Texture.White );
 		Bind( 2, "g_tMask", combiner?.Mask, Texture.White );
 		Bind( 3, "g_tOpacity", state.Opacity, Texture.White );
 		Bind( 4, "g_tSelfIllum", state.SelfIllumination, Texture.Black );
 		Bind( 5, "g_tSelfIllumMask", state.SelfIlluminationMask, Texture.White );
-		mat.Set( "g_vCombineOps", combiner?.Operations ?? new Vector4( -1, 0, 0, 1 ) );
+		mat.Set( "g_vCombineOps", combineOps );
 		mat.Set( "g_flClampMode", (float)clampModes );
-		if ( useGraph ) new MaterialGraphTable().Bind( mat, state );
+
+		var binding = new ProjectorMaterialBinding
+		{
+			Color = colorTex,
+			Color2 = color2Tex,
+			Mask = maskTex,
+			Opacity = opacityTex,
+			CombineOps = combineOps,
+			TintColor = tintColor,
+			ClampMode = clampModes,
+			HasOpacityMap = state.Opacity != null
+		};
+		if ( useGraph )
+		{
+			var (graphData, graphRoot) = new MaterialGraphTable().Bind( mat, state );
+			binding.IsGraph = true;
+			binding.GraphData = graphData;
+			binding.GraphRoot = graphRoot;
+		}
 		if ( transforms != null )
 		{
 			var parameters = Texture.Create( transforms.Count, 1, ImageFormat.RGBA32323232F )
 				.WithStaticUsage().WithData<Vector4>( transforms.ToArray() ).Finish();
 			mat.SetFeature( "F_UV_TRANSFORM", 1 );
 			mat.Set( "g_tUeUvTransforms", parameters );
+			TrackOwnedTexture( mat, parameters );
+			binding.HasUvTransform = true;
+			binding.UvTransforms = parameters;
 		}
+		_projectorBindings.AddOrUpdate( mat, binding );
 	}
 
 	static UvPath AppendUvTransform( UnrealEngine2Mount host, UnrealPackage pkg, UnrealMaterialInfo info, UvPath parent )
@@ -334,9 +398,11 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 
 		if ( state.TwoSided )
 			mat.SetFeature( "F_RENDER_BACKFACES", 1 );
+		if ( !state.ZTest )
+			mat.SetFeature( "F_NO_ZTEST", 1 );
 
-		bool allowBaked = !overrides.Unlit
-			&& state.BlendMode is not (UnrealBlendMode.Additive or UnrealBlendMode.Modulate or UnrealBlendMode.Darken);
+		bool allowBaked = !overrides.Unlit && state.ZTest
+			&& state.BlendMode is not (UnrealBlendMode.Additive or UnrealBlendMode.Modulate or UnrealBlendMode.Darken or UnrealBlendMode.AlphaModulate);
 		if ( allowBaked && lightMapTexture != null )
 		{
 			mat.SetFeature( "F_BAKED_LIGHTING", 1 );
@@ -377,8 +443,13 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 				mat.SetFeature( "F_TRANSLUCENT", 1 );
 			if ( state.BlendMode == UnrealBlendMode.Additive )
 				mat.SetFeature( "F_ADDITIVE_BLEND", 1 );
-			else if ( state.BlendMode is UnrealBlendMode.Modulate or UnrealBlendMode.Darken )
-				mat.SetFeature( "F_MODULATE_BLEND", state.BlendMode == UnrealBlendMode.Modulate ? 1 : 2 );
+			else if ( state.BlendMode is UnrealBlendMode.Modulate or UnrealBlendMode.Darken or UnrealBlendMode.AlphaModulate )
+				mat.SetFeature( "F_MODULATE_BLEND", state.BlendMode switch
+				{
+					UnrealBlendMode.Modulate => 1,
+					UnrealBlendMode.Darken => 2,
+					_ => 3
+				} );
 		}
 
 		BindTextures( mat, state );
@@ -455,6 +526,23 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 		{
 			state.ZWrite = info.ZWrite;
 			state.HasExplicitZWrite = true;
+		}
+
+		if ( info.HasExplicitZTest && !state.HasExplicitZTest )
+		{
+			state.ZTest = info.ZTest;
+			state.HasExplicitZTest = true;
+		}
+
+		if ( info.FadeColor is { } fade )
+		{
+			var c1 = UnrealMath.FromUnrealColor( fade.Color1 );
+			var c2 = UnrealMath.FromUnrealColor( fade.Color2 );
+			state.Diffuse ??= new FadeColorInput(
+				new Vector4( c1.r, c1.g, c1.b, c1.a ),
+				new Vector4( c2.r, c2.g, c2.b, c2.a ),
+				fade.Period, fade.Phase, fade.Sinusoidal );
+			return;
 		}
 
 		if ( info.ConstantColor.HasValue )
@@ -587,6 +675,15 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 			}
 
 			var info = UnrealTexture.ReadMaterial( pkg, exp );
+			if ( info.FadeColor is { } fade )
+			{
+				var c1 = UnrealMath.FromUnrealColor( fade.Color1 );
+				var c2 = UnrealMath.FromUnrealColor( fade.Color2 );
+				return new FadeColorInput(
+					new Vector4( c1.r, c1.g, c1.b, c1.a ),
+					new Vector4( c2.r, c2.g, c2.b, c2.a ),
+					fade.Period, fade.Phase, fade.Sinusoidal );
+			}
 			if ( (exp.ClassName.Equals( "ConstantColor", StringComparison.OrdinalIgnoreCase )
 				|| exp.ClassName.Equals( "FadeColor", StringComparison.OrdinalIgnoreCase ))
 				&& info.ConstantColor is { } color )

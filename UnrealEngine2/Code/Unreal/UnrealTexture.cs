@@ -67,7 +67,8 @@ public enum UnrealBlendMode : byte
 	Additive = 2,
 	Modulate = 3,
 	Invisible = 4,
-	Darken = 5
+	Darken = 5,
+	AlphaModulate = 6
 }
 
 public enum UnrealCombineColorOp : byte
@@ -116,10 +117,12 @@ public enum UnrealEnvironmentSpace : byte
 
 public readonly record struct UnrealSequenceItem( UnrealObjectRef Material, float Duration, bool Fade );
 public sealed record UnrealMaterialSequence( UnrealSequenceItem[] Items, bool Loop, bool Paused );
+public sealed record UnrealFadeColor( UColor Color1, UColor Color2, float Period, float Phase, bool Sinusoidal );
 
 public sealed class UnrealMaterialInfo
 {
 	public UnrealMaterialSequence Sequence { get; init; }
+	public UnrealFadeColor FadeColor { get; init; }
 	public string ClassName { get; init; }
 	public UnrealObjectRef DiffuseRef { get; init; }
 	public UnrealObjectRef SecondaryRef { get; init; }
@@ -138,6 +141,8 @@ public sealed class UnrealMaterialInfo
 	public byte AlphaRef { get; init; } = 128;
 	public bool ZWrite { get; init; }
 	public bool HasExplicitZWrite { get; init; }
+	public bool ZTest { get; init; } = true;
+	public bool HasExplicitZTest { get; init; }
 	public UColor? ConstantColor { get; init; }
 
 	// Combiner fields
@@ -385,7 +390,7 @@ public static class UnrealTexture
 			{
 				1 => UnrealBlendMode.Modulate,
 				2 => UnrealBlendMode.AlphaBlend,
-				3 => UnrealBlendMode.AlphaBlend,
+				3 => UnrealBlendMode.AlphaModulate,
 				4 => UnrealBlendMode.Additive, // FB_Translucent is additive in UE2
 				5 => UnrealBlendMode.Darken,
 				6 => UnrealBlendMode.Additive, // FB_Brighten
@@ -404,7 +409,9 @@ public static class UnrealTexture
 				AlphaTest = props.GetBool( "AlphaTest" ),
 				AlphaRef = (byte)props.GetInt( "AlphaRef", 0 ),
 				ZWrite = props.GetBool( "ZWrite", fallback: true ),
-				HasExplicitZWrite = true
+				HasExplicitZWrite = true,
+				ZTest = props.GetBool( "ZTest", fallback: true ),
+				HasExplicitZTest = true
 			};
 		}
 
@@ -559,14 +566,28 @@ public static class UnrealTexture
 			}
 		}
 
+		UnrealFadeColor fadeColor = null;
+		UColor? constantColor = null;
+		if ( cls.Equals( "FadeColor", StringComparison.OrdinalIgnoreCase ) )
+		{
+			var c1 = props.Find( "Color1" )?.ColorValue ?? default;
+			var c2 = props.Find( "Color2" )?.ColorValue ?? default;
+			float period = props.GetFloat( "FadePeriod", 0f );
+			float phase = props.GetFloat( "FadePhase", 0f );
+			bool sinusoidal = props.GetInt( "ColorFadeType", 0 ) == 1;
+			if ( float.IsFinite( period ) && period > 0.0001f )
+				fadeColor = new UnrealFadeColor( c1, c2, period, float.IsFinite( phase ) ? phase : 0f, sinusoidal );
+			else
+				constantColor = (props.Find( "Color1" ) ?? props.Find( "Color2" ))?.ColorValue ?? new UColor( 255, 255, 255, 255 );
+		}
+
 		return new UnrealMaterialInfo
 		{
 			ClassName = cls,
 			DiffuseRef = inner,
 			OpacityRef = cls.Equals( "OpacityModifier", StringComparison.OrdinalIgnoreCase ) ? RefOf( "Opacity" ) : default,
-			ConstantColor = cls.Equals( "FadeColor", StringComparison.OrdinalIgnoreCase )
-				? (props.Find( "Color1" ) ?? props.Find( "Color2" ))?.ColorValue ?? new UColor( 255, 255, 255, 255 )
-				: null,
+			ConstantColor = constantColor,
+			FadeColor = fadeColor,
 			Sequence = sequence,
 			FallbackRef = fallback,
 			TwoSided = props.GetBool( "TwoSided" ) || props.GetBool( "bTwoSided" ),

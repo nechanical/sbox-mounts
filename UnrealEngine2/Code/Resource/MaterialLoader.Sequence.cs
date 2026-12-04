@@ -29,6 +29,7 @@ public sealed partial class MaterialLoader
 		readonly List<Vector4> rows = new() { default }; // node 0 is the default white input
 		readonly Dictionary<MaterialInput, int> inputs = new();
 		readonly Dictionary<ResolvedMaterialState, int> states = new();
+		readonly HashSet<Texture> referencedTextures = new();
 
 		public static bool RequiresGraph( ResolvedMaterialState s ) =>
 			s.Animation != null || s.Specular != null || IsGraph( s.Diffuse, permitFlatCombiner: true ) || IsGraph( s.Opacity ) ||
@@ -41,7 +42,7 @@ public sealed partial class MaterialLoader
 			_ => true
 		};
 
-		public void Bind( Material mat, ResolvedMaterialState state )
+		public (Texture Data, int Root) Bind( Material mat, ResolvedMaterialState state )
 		{
 			int root = State( state );
 			int height = (rows.Count + RowWidth - 1) / RowWidth;
@@ -52,6 +53,10 @@ public sealed partial class MaterialLoader
 			mat.SetFeature( "F_MATERIAL_GRAPH", 1 );
 			mat.Set( "g_flUeGraphRoot", (float)root );
 			mat.Set( "g_tUeGraphData", data );
+			TrackOwnedTexture( mat, data );
+			foreach ( var tex in referencedTextures )
+				TrackOwnedTexture( mat, tex );
+			return (data, root);
 		}
 
 		int State( ResolvedMaterialState s )
@@ -95,6 +100,12 @@ public sealed partial class MaterialLoader
 					rows.Add( tint );
 					rows.Add( color.Tint );
 					break;
+				case FadeColorInput fade:
+					node = rows.Count;
+					rows.Add( new Vector4( 5, fade.Period, fade.Phase, fade.Sinusoidal ? 1f : 0f ) );
+					rows.Add( fade.Color1 );
+					rows.Add( fade.Color2 );
+					break;
 				case AnimationInput animation:
 					node = Sequence( animation.Timeline, Input );
 					break;
@@ -104,6 +115,7 @@ public sealed partial class MaterialLoader
 
 		int TextureNode( int kind, Texture texture, int clamp, UvPath uv, UnrealEnvironmentSpace space )
 		{
+			if ( texture != null ) referencedTextures.Add( texture );
 			int first = rows.Count;
 			uv?.WriteTo( rows );
 			int node = rows.Count;
