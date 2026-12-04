@@ -120,12 +120,15 @@ public static class UnrealProperties
 			int valueEnd = valueStart + size;
 
 			// UE2 SavePackage can under-report Tag.Size by +1 byte per 3-byte object CompactIndex (>= 8192)
-			// inside embedded .rom structs/arrays (e.g. StaticMesh.Materials, TerrainInfo.Layers[i]:TerrainLayer).
+			// inside embedded .rom structs/arrays (e.g. StaticMesh.Materials, TerrainInfo.DecoLayers).
 			if ( type == UnrealPropertyType.Array && (
 				propName.Equals( "Materials", StringComparison.OrdinalIgnoreCase ) ||
+				propName.Equals( "DecoLayers", StringComparison.OrdinalIgnoreCase ) ||
 				propName.Equals( "SoundEmitters", StringComparison.OrdinalIgnoreCase ) ||
 				propName.Equals( "RoomDoorsList", StringComparison.OrdinalIgnoreCase ) ||
-				propName.Equals( "SequenceItems", StringComparison.OrdinalIgnoreCase )) )
+				propName.Equals( "SequenceItems", StringComparison.OrdinalIgnoreCase ) ||
+				propName.Equals( "Waves", StringComparison.OrdinalIgnoreCase ) ||
+				propName.Equals( "Dialogues", StringComparison.OrdinalIgnoreCase )) )
 			{
 				int arrEnd = TryAdvanceTaggedStructArray( r, pkg, valueStart, valueEnd, limit );
 				list.Add( new UnrealProperty
@@ -242,7 +245,7 @@ public static class UnrealProperties
 			if ( string.IsNullOrEmpty( firstName ) || (firstName != "None" && !char.IsLetter( firstName[0] )) )
 				return tagEnd;
 
-			int maxEnd = tagEnd + Math.Min( endOffset - tagEnd, count * 4 );
+			int maxEnd = tagEnd + Math.Min( endOffset - tagEnd, Math.Max( 12, count * 8 ) );
 			r.Seek( peekPos );
 			for ( int i = 0; i < count; i++ )
 			{
@@ -250,7 +253,9 @@ public static class UnrealProperties
 				if ( !terminated ) return tagEnd;
 			}
 
-			if ( r.Position >= tagEnd && r.Position <= maxEnd )
+			if ( r.Position == tagEnd )
+				return tagEnd;
+			if ( r.Position > tagEnd && r.Position <= maxEnd && LooksLikeOuterPropertyOrNone( r, pkg, r.Position, endOffset ) )
 				return r.Position;
 		}
 		catch

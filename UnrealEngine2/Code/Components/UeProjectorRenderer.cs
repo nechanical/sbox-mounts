@@ -116,10 +116,10 @@ public sealed partial class UeProjector
 
 		int blend = FrameBufferBlendingOp switch
 		{
-			1 => 1, // Modulate
+			0 or 1 => 1, // PB_None / PB_Modulate (UE2 PB_None decals/caustics use opaque 2x-modulate textures)
 			3 when MaterialBlendingOp == 1 => 3, // Add the projection multiplied by the receiver
 			3 => 2, // Add
-			_ => 0 // AlphaBlend, or direct source when no framebuffer operation is requested
+			_ => 0 // PB_AlphaBlend (2)
 		};
 		_decalMaterial = _decalMaterials[blend];
 		if ( _decalMaterial == null )
