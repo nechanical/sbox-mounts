@@ -1,4 +1,6 @@
 using Sandbox.Physics;
+using System.Collections.Concurrent;
+using System.Runtime.CompilerServices;
 
 namespace UnrealEngine2;
 
@@ -6,6 +8,8 @@ public static class UeCollision
 {
 	public const string SweepOnly = "ue2_block_non_zero_extent";
 	public const string LineOnly = "ue2_no_non_zero_extent";
+	static readonly string[] DefaultHullExclusions = [LineOnly];
+	static readonly ConditionalWeakTable<CollisionRules, ConcurrentDictionary<string, string[]>> HullExclusionsByRules = new();
 
 	/// <summary>Use with a zero-extent world query. Physical blockers for movement can have different geometry.</summary>
 	public static SceneTrace ForUnrealLine( this SceneTrace trace ) => trace.WithoutTags( SweepOnly, "ue2_class_blocker" );
@@ -15,9 +19,15 @@ public static class UeCollision
 	// Select a single UE pawn class and use the same exclusions for sweeps and controllers.
 	public static string[] HullExclusions( Scene scene, string pawnClass )
 	{
-		var rules = scene.PhysicsWorld.CollisionRules;
-		return rules.Defaults.Keys.Where( t => t.StartsWith( ClassFilterPrefix, StringComparison.Ordinal )
-			&& rules.GetCollisionRule( t, pawnClass ) == CollisionRules.Result.Ignore ).Prepend( LineOnly ).ToArray();
+		var rules = scene?.PhysicsWorld?.CollisionRules;
+		if ( rules == null ) return DefaultHullExclusions;
+
+		// SetRule replaces the rules object, so a changed mask gets a fresh cache.
+		var byPawn = HullExclusionsByRules.GetValue( rules, static _ => new( StringComparer.OrdinalIgnoreCase ) );
+		return byPawn.GetOrAdd( pawnClass ?? string.Empty, static (pawn, collisionRules) => collisionRules.Defaults.Keys
+			.Where( tag => tag.StartsWith( ClassFilterPrefix, StringComparison.Ordinal )
+				&& collisionRules.GetCollisionRule( tag, pawn ) == CollisionRules.Result.Ignore )
+			.Prepend( LineOnly ).ToArray(), rules );
 	}
 
 	public static SceneTrace ForUnrealHull( this SceneTrace trace, Scene scene, string pawnClass )
@@ -116,7 +126,8 @@ public sealed class UeBarrierRules : GameObjectSystem<UeBarrierRules>
 
 public sealed class UeLineCollider : Component, Component.ExecuteInEditor
 {
-	protected override void OnEnabled() => UeCollision.SetRule( Scene, UeCollision.LineOnly, Array.Empty<string>() );
+	protected override void OnEnabled() => Scene?.GetSystem<UeBarrierRules>()?.Add( UeCollision.LineOnly, Array.Empty<string>() );
+	protected override void OnDisabled() => Scene?.GetSystem<UeBarrierRules>()?.Remove( UeCollision.LineOnly );
 }
 
 public sealed partial class UeBlockingVolume

@@ -59,7 +59,7 @@ public static class UnrealProperties
 		{
 			int nameIdx = r.ReadCompactIndex();
 			string propName = pkg.GetName( nameIdx );
-			if ( propName == "None" && r.Position <= limit )
+			if ( propName.Equals( "None", StringComparison.OrdinalIgnoreCase ) && r.Position <= limit )
 			{
 				terminatedByNone = true;
 				break;
@@ -121,14 +121,7 @@ public static class UnrealProperties
 
 			// UE2 SavePackage can under-report Tag.Size by +1 byte per 3-byte object CompactIndex (>= 8192)
 			// inside embedded .rom structs/arrays (e.g. StaticMesh.Materials, TerrainInfo.DecoLayers).
-			if ( type == UnrealPropertyType.Array && (
-				propName.Equals( "Materials", StringComparison.OrdinalIgnoreCase ) ||
-				propName.Equals( "DecoLayers", StringComparison.OrdinalIgnoreCase ) ||
-				propName.Equals( "SoundEmitters", StringComparison.OrdinalIgnoreCase ) ||
-				propName.Equals( "RoomDoorsList", StringComparison.OrdinalIgnoreCase ) ||
-				propName.Equals( "SequenceItems", StringComparison.OrdinalIgnoreCase ) ||
-				propName.Equals( "Waves", StringComparison.OrdinalIgnoreCase ) ||
-				propName.Equals( "Dialogues", StringComparison.OrdinalIgnoreCase )) )
+			if ( type == UnrealPropertyType.Array )
 			{
 				int arrEnd = TryAdvanceTaggedStructArray( r, pkg, valueStart, valueEnd, limit );
 				list.Add( new UnrealProperty
@@ -213,7 +206,7 @@ public static class UnrealProperties
 			r.Seek( pos );
 			int nameIdx = r.ReadCompactIndex();
 			string name = pkg.GetName( nameIdx );
-			if ( name == "None" ) return r.Position <= limit;
+			if ( name.Equals( "None", StringComparison.OrdinalIgnoreCase ) ) return r.Position <= limit;
 			if ( string.IsNullOrEmpty( name ) || !char.IsLetter( name[0] ) ) return false;
 			if ( r.Position >= limit ) return false;
 			byte info = r.ReadByte();
@@ -240,13 +233,12 @@ public static class UnrealProperties
 				return tagEnd;
 
 			int peekPos = r.Position;
-			int firstIdx = r.ReadCompactIndex();
-			string firstName = pkg.GetName( firstIdx );
-			if ( string.IsNullOrEmpty( firstName ) || (firstName != "None" && !char.IsLetter( firstName[0] )) )
+			// The first tag header must fit in the declared payload. In an object-reference array,
+			// the first index can name a valid property even when there are no tag bytes after it.
+			if ( count > tagEnd - peekPos || !LooksLikeOuterPropertyOrNone( r, pkg, peekPos, tagEnd ) )
 				return tagEnd;
 
 			int maxEnd = tagEnd + Math.Min( endOffset - tagEnd, Math.Max( 12, count * 8 ) );
-			r.Seek( peekPos );
 			for ( int i = 0; i < count; i++ )
 			{
 				ReadProperties( r, pkg, maxEnd, out bool terminated );
@@ -373,7 +365,7 @@ public static class UnrealProperties
 					ArrayIndex = arrayIndex,
 					RawOffset = rawOffset,
 					RawSize = rawSize,
-					Vec3Value = r.ReadVec3()
+					Vec3Value = rawSize >= 12 ? r.ReadVec3() : default
 				};
 
 			case UnrealPropertyType.Rotator:
@@ -384,7 +376,7 @@ public static class UnrealProperties
 					ArrayIndex = arrayIndex,
 					RawOffset = rawOffset,
 					RawSize = rawSize,
-					RotatorValue = r.ReadRotator()
+					RotatorValue = rawSize >= 12 ? r.ReadRotator() : default
 				};
 
 			case UnrealPropertyType.Struct:

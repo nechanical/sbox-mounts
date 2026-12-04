@@ -15,6 +15,8 @@ public sealed partial class UeEmitter
 		public Vector3 StartSize;
 		public float SpinAngle;
 		public float SpinRate;
+		public Vector3 SpinAngle3D;
+		public Vector3 SpinRate3D;
 		public int Tile;
 		public int NextTile;
 		public Vector3 BeamOffset;
@@ -42,6 +44,9 @@ public sealed partial class UeEmitter
 		public int TileCount;
 		public bool IsRelative;
 		public bool IsBeam;
+
+		public bool Finished => InitialSpawnsRemaining == 0 && RecurringRate <= 0f && !Def.RespawnDeadParticles
+			&& InitialDelay <= 0f && AliveCount == 0 && TotalSpawns > 0;
 	}
 
 	static readonly Material[] _blendMaterials = new Material[5];
@@ -51,6 +56,7 @@ public sealed partial class UeEmitter
 	List<Vertex> _verts;
 	Random _rng;
 	bool _warmedUp;
+	Vector3 _emitterScale;
 	float _boundsRadius;
 	Vector3 _lastOrigin;
 
@@ -58,14 +64,12 @@ public sealed partial class UeEmitter
 	{
 		blendMode = Math.Clamp( blendMode, 0, 4 );
 		var mat = _blendMaterials[blendMode];
-		if ( mat != null ) return mat;
+		if ( mat != null && !mat.IsError ) return mat;
 
 		mat = Material.Create( $"ue2_particle_b{blendMode}", "shaders/ue2_particle.shader" );
-		if ( mat != null )
-		{
-			mat.SetFeature( "F_BLEND_MODE", blendMode );
-			_blendMaterials[blendMode] = mat;
-		}
+		if ( mat == null || mat.IsError ) return null;
+		mat.SetFeature( "F_BLEND_MODE", blendMode );
+		_blendMaterials[blendMode] = mat;
 		return mat;
 	}
 
@@ -96,6 +100,14 @@ public sealed partial class UeEmitter
 		return found != null && !found.IsError ? found : null;
 	}
 
+	Vector3 EmitterScale()
+		=> (MathF.Abs( DrawScale ) > 1e-4f ? DrawScale : 1f) * new Vector3(
+			MathF.Abs( DrawScale3D.x ) > 1e-4f ? DrawScale3D.x : 1f,
+			MathF.Abs( DrawScale3D.y ) > 1e-4f ? DrawScale3D.y : 1f,
+			MathF.Abs( DrawScale3D.z ) > 1e-4f ? DrawScale3D.z : 1f );
+
+	static Vector3 MaxRangeMagnitude( Vector3 min, Vector3 max ) => min.Abs().ComponentMax( max.Abs() );
+
 	protected override void OnEnabled()
 	{
 		Cleanup();
@@ -104,14 +116,17 @@ public sealed partial class UeEmitter
 
 		_rng = new Random( HashCode.Combine( GameObject?.Name, WorldPosition.x, WorldPosition.y, WorldPosition.z ) );
 		_runtimes = new List<SubRuntime>( SubEmitters.Count );
+		_emitterScale = EmitterScale();
 
+		var scale = _emitterScale.Abs();
+		float maxScale = MathF.Max( scale.x, MathF.Max( scale.y, scale.z ) );
 		float maxReach = 64f;
 		foreach ( var def in SubEmitters )
 		{
 			if ( def == null || def.Disabled ) continue;
-			bool mesh = def.ClassName == "MeshEmitter";
-			bool beam = def.ClassName == "BeamEmitter";
-			if ( !mesh && !beam && def.ClassName != "SpriteEmitter" ) continue;
+			bool mesh = string.Equals( def.ClassName, "MeshEmitter", StringComparison.OrdinalIgnoreCase );
+			bool beam = string.Equals( def.ClassName, "BeamEmitter", StringComparison.OrdinalIgnoreCase );
+			if ( !mesh && !beam && !string.Equals( def.ClassName, "SpriteEmitter", StringComparison.OrdinalIgnoreCase ) ) continue;
 
 			int maxP = Math.Clamp( def.MaxParticles > 0 ? def.MaxParticles : 10, 1, MaxSimulatedParticles );
 			float minLife = MathF.Max( 0.02f, MathF.Min( def.LifetimeMin, def.LifetimeMax ) );
@@ -126,12 +141,11 @@ public sealed partial class UeEmitter
 				Particles = new Particle[maxP],
 				InitialRate = initialRate,
 				RecurringRate = MathF.Max( 0f, def.ParticlesPerSecond ),
-				InitialSpawnsRemaining = initialRate > 0f ? maxP : 0,
-				InitialDelay = MathF.Max( 0f, RandRange( def.InitialDelayMin, def.InitialDelayMax ) ),
 				TileCount = Math.Max( 1, def.USubdivisions ) * Math.Max( 1, def.VSubdivisions ),
 				IsRelative = def.CoordinateSystem == 1,
 				IsBeam = beam
 			};
+			ResetInitialSpawning( rt );
 			if ( mesh )
 			{
 				rt.Model = def.EmbeddedMesh ?? (string.IsNullOrEmpty( def.StaticMeshPath ) ? null : Model.Load( def.StaticMeshPath ));
@@ -152,23 +166,38 @@ public sealed partial class UeEmitter
 			}
 			_runtimes.Add( rt );
 
-			// Estimate generous bounding radius so SceneCustomObject is never frustum-culled early
-			float locExtent = MathF.Max( def.StartLocationMin.Length, def.StartLocationMax.Length )
-				+ MathF.Max( def.SphereRadiusMin, def.SphereRadiusMax ) + def.StartLocationOffset.Length;
-			float velExtent = MathF.Max( def.StartVelocityMin.Length, def.StartVelocityMax.Length ) * maxLife
-				+ 0.5f * def.Acceleration.Length * maxLife * maxLife;
-			float sizeExtent = MathF.Max( def.StartSizeMin.Length, def.StartSizeMax.Length );
-			float beamExtent = beam ? MathF.Max( def.BeamDistanceMin, def.BeamDistanceMax ) : 0f;
+			// Bound the full sampled ranges, including mixed corners under nonuniform scale.
+			float locExtent = def.StartLocationShape == 1
+				? MathF.Max( MathF.Abs( def.SphereRadiusMin ), MathF.Abs( def.SphereRadiusMax ) ) * maxScale
+				: (MaxRangeMagnitude( def.StartLocationMin, def.StartLocationMax ) * scale).Length;
+			locExtent += (def.StartLocationOffset * scale).Length;
+			float maxSpeed = (MaxRangeMagnitude( def.StartVelocityMin, def.StartVelocityMax ) * scale).Length;
+			float velExtent = maxSpeed * maxLife + 0.5f * (def.Acceleration * scale).Length * maxLife * maxLife;
+			var maxSize = MaxRangeMagnitude( def.StartSizeMin, def.StartSizeMax );
+			maxSize = def.UniformSize ? new Vector3( maxSize.x ) : maxSize.ComponentMax( new Vector3( maxSize.x ) );
+			if ( !mesh ) maxSize = maxSize.ComponentMax( new Vector3( 12f, 12f, 0f ) );
+			float sizeCurveMax = 1f;
+			if ( def.UseSizeScale && def.SizeScale != null )
+				foreach ( var key in def.SizeScale ) sizeCurveMax = MathF.Max( sizeCurveMax, MathF.Abs( key.Size ) );
+			float sizeExtent = (maxSize * scale).Length * sizeCurveMax;
+			float beamExtent = 0f;
 			if ( beam )
 			{
+				beamExtent = MathF.Max( MathF.Abs( def.BeamDistanceMin ), MathF.Abs( def.BeamDistanceMax ) ) * maxScale;
+				if ( def.BeamEndPointMode == 6 ) beamExtent *= maxSize.y * sizeCurveMax / UnrealMath.UnitScale;
 				foreach ( var end in def.BeamEndPoints )
 				{
-					beamExtent = MathF.Max( beamExtent, MathF.Max( end.OffsetMin.Length, end.OffsetMax.Length ) );
+					var offset = MaxRangeMagnitude( end.OffsetMin, end.OffsetMax );
+					float offsetExtent = (offset * scale).Length;
+					if ( def.BeamEndPointMode == 5 )
+						offsetExtent = (TargetToWorld( Vector3.Zero ) - WorldPosition).Length
+							+ (offset * (GameObject.Parent?.WorldScale ?? Vector3.One)).Length;
+					beamExtent = MathF.Max( beamExtent, offsetExtent );
 					foreach ( var target in end.Targets )
-						beamExtent = MathF.Max( beamExtent, (TargetToWorld( target ) - WorldPosition).Length );
+						beamExtent = MathF.Max( beamExtent, (TargetToWorld( target ) - WorldPosition).Length
+							+ (offset * scale * (GameObject.Parent?.WorldScale ?? Vector3.One)).Length );
 				}
-				beamExtent = MathF.Max( beamExtent, MathF.Max( def.StartVelocityMin.Length, def.StartVelocityMax.Length ) );
-				beamExtent += MathF.Max( def.BeamNoiseMin.Length, def.BeamNoiseMax.Length );
+				beamExtent = MathF.Max( beamExtent, maxSpeed ) + (MaxRangeMagnitude( def.BeamNoiseMin, def.BeamNoiseMax ) * scale).Length;
 			}
 			maxReach = MathF.Max( maxReach, locExtent + velExtent + sizeExtent * 2f + beamExtent + 64f );
 		}
@@ -217,6 +246,14 @@ public sealed partial class UeEmitter
 		_warmedUp = false;
 	}
 
+	void ResetInitialSpawning( SubRuntime rt )
+	{
+		rt.InitialSpawnsRemaining = rt.InitialRate > 0f ? rt.Particles.Length : 0;
+		rt.InitialDelay = MathF.Max( 0f, RandRange( rt.Def.InitialDelayMin, rt.Def.InitialDelayMax ) );
+		rt.SpawnAccum = 0d;
+		rt.TotalSpawns = 0;
+	}
+
 	protected override void OnUpdate()
 	{
 		if ( _runtimes == null ) return;
@@ -261,10 +298,23 @@ public sealed partial class UeEmitter
 		}
 
 		float dt = Math.Clamp( Time.Delta, 0f, MaxStepDt );
+		bool allFinished = AutoReset || AutoDestroy;
 		foreach ( var rt in _runtimes )
 		{
 			if ( dt > 0f ) Step( rt, dt, origin, rot, rt.IsRelative ? movement : Vector3.Zero );
 			if ( rt.Model != null ) UpdateMeshParticles( rt, rot );
+			allFinished = allFinished && rt.Finished;
+		}
+
+		if ( !allFinished ) return;
+		if ( AutoReset )
+		{
+			foreach ( var rt in _runtimes ) ResetInitialSpawning( rt );
+			_warmedUp = false;
+		}
+		else if ( Scene is { IsEditor: false } )
+		{
+			GameObject.Destroy();
 		}
 	}
 
@@ -279,7 +329,8 @@ public sealed partial class UeEmitter
 		}
 
 		var def = rt.Def;
-		var accel = rt.IsRelative ? rot * def.Acceleration : def.Acceleration;
+		var accel = def.Acceleration * _emitterScale;
+		if ( rt.IsRelative ) accel = rot * accel;
 		var arr = rt.Particles;
 		bool initial = rt.InitialSpawnsRemaining > 0;
 		bool replaceOnDeath = !initial && rt.RecurringRate <= 0f && def.RespawnDeadParticles;
@@ -302,7 +353,12 @@ public sealed partial class UeEmitter
 			{
 				particle.Pos += particle.Vel * dt + accel * (0.5f * dt * dt);
 				particle.Vel += accel * dt;
-				particle.SpinAngle += particle.SpinRate * dt;
+				if ( rt.Model != null )
+				{
+					particle.SpinAngle3D += particle.SpinRate3D * dt;
+					particle.SpinAngle = particle.SpinAngle3D.x;
+				}
+				else particle.SpinAngle += particle.SpinRate * dt;
 			}
 			if ( particle.Alive ) alive++;
 		}
@@ -351,8 +407,9 @@ public sealed partial class UeEmitter
 			offset = RandVector( def.StartLocationMin, def.StartLocationMax );
 		}
 
-		offset += def.StartLocationOffset;
-		var vel = RandVector( def.StartVelocityMin, def.StartVelocityMax );
+		offset = (offset + def.StartLocationOffset) * _emitterScale;
+		var startVelocity = RandVector( def.StartVelocityMin, def.StartVelocityMax );
+		var vel = startVelocity * _emitterScale;
 
 		if ( rt.IsRelative )
 		{
@@ -381,25 +438,41 @@ public sealed partial class UeEmitter
 		p.Alive = true;
 		p.Age = Math.Clamp( initialAge, 0f, life * 0.9f );
 		p.Lifetime = life;
-		var accel = rt.IsRelative ? rot * def.Acceleration : def.Acceleration;
+		var accel = def.Acceleration * _emitterScale;
+		if ( rt.IsRelative ) accel = rot * accel;
 		p.Pos = origin + offset + vel * p.Age + accel * (0.5f * p.Age * p.Age);
 		p.Vel = vel + accel * p.Age;
-		p.StartSize = new Vector3( sx, sy, sz );
-		p.SpinAngle = def.SpinParticles ? RandRange( def.StartSpinMin, def.StartSpinMax ) * MathF.Tau : 0f;
-		p.SpinRate = def.SpinParticles ? RandRange( def.SpinsPerSecondMin, def.SpinsPerSecondMax ) * MathF.Tau : 0f;
+		p.StartSize = new Vector3( sx, sy, sz ) * (rt.Model == null ? _emitterScale.Abs() : _emitterScale);
+		if ( def.SpinParticles && rt.Model != null )
+		{
+			p.SpinAngle3D = SampleSpin( def.StartSpin3DMin, def.StartSpin3DMax, def.StartSpinMin, def.StartSpinMax );
+			p.SpinRate3D = SampleSpin( def.SpinsPerSecond3DMin, def.SpinsPerSecond3DMax, def.SpinsPerSecondMin, def.SpinsPerSecondMax );
+			p.SpinAngle = p.SpinAngle3D.x;
+			p.SpinRate = p.SpinRate3D.x;
+		}
+		else
+		{
+			p.SpinAngle3D = p.SpinRate3D = Vector3.Zero;
+			p.SpinAngle = def.SpinParticles ? RandRange( def.StartSpinMin, def.StartSpinMax ) * MathF.Tau : 0f;
+			p.SpinRate = def.SpinParticles ? RandRange( def.SpinsPerSecondMin, def.SpinsPerSecondMax ) * MathF.Tau : 0f;
+		}
 		p.Tile = tile;
 		p.NextTile = nextTile;
 		rt.TotalSpawns++;
-		if ( rt.IsBeam ) InitBeam( rt, ref p, rot, vel );
+		if ( rt.IsBeam ) InitBeam( rt, ref p, rot, startVelocity, sy );
 	}
+
+	Vector3 SampleSpin( Vector3 min, Vector3 max, float legacyMin, float legacyMax )
+		=> min == Vector3.Zero && max == Vector3.Zero
+			? new Vector3( RandRange( legacyMin, legacyMax ) * MathF.Tau, 0f, 0f )
+			: RandVector( min, max ) * MathF.Tau;
 
 	Vector3 TargetToWorld( Vector3 target )
 		=> GameObject.Parent == null ? target : GameObject.Parent.WorldTransform.PointToWorld( target );
 
-	void InitBeam( SubRuntime rt, ref Particle p, Rotation rot, Vector3 velocity )
+	void InitBeam( SubRuntime rt, ref Particle p, Rotation rot, Vector3 velocity, float authoredHalfHeight )
 	{
 		var def = rt.Def;
-		var direction = velocity.LengthSquared > 0.001f ? velocity.Normal : rot.Forward;
 		var distance = RandRange( def.BeamDistanceMin, def.BeamDistanceMax );
 		var configured = def.BeamEndPoints;
 		UeBeamEndPoint end = null;
@@ -421,14 +494,24 @@ public sealed partial class UeEmitter
 		}
 
 		p.BeamFixedTarget = false;
-		p.BeamOffset = def.BeamEndPointMode is 1 or 6 ? direction * distance : velocity;
+		var beamOffset = velocity;
+		if ( def.BeamEndPointMode is 1 or 6 )
+		{
+			var fallbackDirection = rt.IsRelative ? Vector3.Forward : rot.Forward;
+			var direction = velocity.LengthSquared > 0.001f ? velocity.Normal : fallbackDirection;
+			// Dynamic distance uses the authored size so the actor scale is applied once.
+			if ( def.BeamEndPointMode == 6 ) distance *= authoredHalfHeight / UnrealMath.UnitScale;
+			beamOffset = direction * distance;
+		}
+		beamOffset *= _emitterScale;
+		p.BeamOffset = rt.IsRelative ? rot * beamOffset : beamOffset;
 		if ( end != null && def.BeamEndPointMode is 2 or 3 or 4 or 5 )
 		{
 			var offset = RandVector( end.OffsetMin, end.OffsetMax );
 			if ( def.BeamEndPointMode == 3 && end.Targets.Count > 0 )
 			{
 				p.BeamFixedTarget = true;
-				p.BeamTarget = end.Targets[_rng.Next( end.Targets.Count )] + offset;
+				p.BeamTarget = end.Targets[_rng.Next( end.Targets.Count )] + offset * _emitterScale;
 			}
 			else if ( def.BeamEndPointMode == 5 )
 			{
@@ -437,9 +520,10 @@ public sealed partial class UeEmitter
 			}
 			else
 			{
+				offset *= _emitterScale;
 				p.BeamOffset = rt.IsRelative ? rot * offset : offset;
 				if ( def.BeamEndPointMode == 4 && p.BeamOffset.LengthSquared > 0.001f )
-					p.BeamOffset = Scene.Trace.Ray( p.Pos, p.Pos + p.BeamOffset ).Run().EndPosition - p.Pos;
+					p.BeamOffset = Scene.Trace.Ray( p.Pos, p.Pos + p.BeamOffset ).ForUnrealLine().Run().EndPosition - p.Pos;
 			}
 		}
 
@@ -448,7 +532,7 @@ public sealed partial class UeEmitter
 		{
 			p.BeamNoise ??= new Vector3[segments + 1];
 			for ( int i = 1; i < segments; i++ )
-				p.BeamNoise[i] = RandVector( def.BeamNoiseMin, def.BeamNoiseMax );
+				p.BeamNoise[i] = RandVector( def.BeamNoiseMin, def.BeamNoiseMax ) * _emitterScale;
 		}
 	}
 
@@ -474,8 +558,11 @@ public sealed partial class UeEmitter
 
 			float rel = Math.Clamp( p.Age / p.Lifetime, 0f, 1f );
 			var scale = p.StartSize * EvalSizeScale( def, rel );
-			var rotation = actorRotation * Rotation.FromYaw( p.SpinAngle * 180f / MathF.PI );
-			sceneModel.Transform = new Transform( p.Pos, rotation, scale );
+			var spin = p.SpinAngle3D;
+			var rotation = spin.y == 0f && spin.z == 0f
+				? Rotation.FromYaw( p.SpinAngle * 180f / MathF.PI )
+				: new Angles( spin.y * 180f / MathF.PI, spin.x * 180f / MathF.PI, spin.z * 180f / MathF.PI ).ToRotation();
+			sceneModel.Transform = new Transform( p.Pos, actorRotation * rotation, scale );
 			if ( def.UseParticleColor || def.FadeIn || def.FadeOut )
 				sceneModel.ColorTint = EvalColor( def, p.Age, p.Lifetime, rel ).ToColor( true );
 			sceneModel.RenderingEnabled = true;
@@ -605,7 +692,7 @@ public sealed partial class UeEmitter
 		Vector3 start = particle.Pos;
 		Vector3 end = particle.BeamFixedTarget
 			? TargetToWorld( particle.BeamTarget )
-			: start + particle.BeamOffset * (def.BeamEndPointMode == 6 ? particle.StartSize.y * sizeMultiplier / UnrealMath.UnitScale : 1f);
+			: start + particle.BeamOffset * (def.BeamEndPointMode == 6 ? sizeMultiplier : 1f);
 		if ( (end - start).LengthSquared < 1e-4f ) return;
 
 		int segments = particle.BeamNoise?.Length - 1 ?? 1;

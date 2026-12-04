@@ -4,6 +4,8 @@ namespace UnrealEngine2;
 
 public sealed partial class MapLoader
 {
+	const int MaxProjectorVertices = 12_000;
+
 	readonly record struct ProjectorTerrain( Vector3[] Positions, int[] Indices, BBox Bounds );
 	readonly record struct ProjectorMesh( UnrealStaticMeshPlacement Placement, Transform Transform, BBox Bounds );
 	readonly record struct ProjectorBspFace( Vector3[] Vertices, Vector3 Normal, BBox Bounds, bool Unlit );
@@ -76,8 +78,9 @@ public sealed partial class MapLoader
 				{
 					foreach ( var face in bspFaces )
 					{
+						if ( triangles.Count >= MaxProjectorVertices ) break;
 						if ( !volume.WorldBounds.Overlaps( face.Bounds ) || (face.Unlit && !projector.ProjectOnUnlit) ) continue;
-						for ( int i = 1; i < face.Vertices.Length - 1; i++ )
+						for ( int i = 1; i < face.Vertices.Length - 1 && triangles.Count < MaxProjectorVertices; i++ )
 							volume.ClipTriangle( face.Vertices[0], face.Vertices[i + 1], face.Vertices[i], face.Normal,
 								projector.ProjectOnBackfaces, projector.ProjectOnParallelBsp, triangles );
 					}
@@ -87,8 +90,9 @@ public sealed partial class MapLoader
 				{
 					foreach ( var terrain in terrains )
 					{
+						if ( triangles.Count >= MaxProjectorVertices ) break;
 						if ( !volume.WorldBounds.Overlaps( terrain.Bounds ) ) continue;
-						for ( int i = 0; i < terrain.Indices.Length; i += 3 )
+						for ( int i = 0; i < terrain.Indices.Length && triangles.Count < MaxProjectorVertices; i += 3 )
 						{
 							var a = terrain.Positions[terrain.Indices[i]];
 							var b = terrain.Positions[terrain.Indices[i + 1]];
@@ -98,12 +102,13 @@ public sealed partial class MapLoader
 					}
 				}
 
-				if ( projector.ProjectStaticMesh && projector.Fov > 0 && meshes != null )
+				if ( projector.ProjectStaticMesh && meshes != null )
 				{
 					foreach ( var mesh in meshes )
 					{
+						if ( triangles.Count >= MaxProjectorVertices ) break;
 						if ( !volume.WorldBounds.Overlaps( mesh.Bounds ) || (mesh.Placement.Unlit && !projector.ProjectOnUnlit) ) continue;
-						var tag = mesh.Placement.GameplayActor?.Tag ?? mesh.Placement.ClassName;
+						var tag = mesh.Placement.GameplayActor?.Tag ?? mesh.Placement.Tag ?? mesh.Placement.ClassName;
 						if ( !string.IsNullOrEmpty( projector.ProjectTag ) && !projector.ProjectTag.Equals( "None", StringComparison.OrdinalIgnoreCase )
 							&& !projector.ProjectTag.Equals( tag, StringComparison.OrdinalIgnoreCase ) ) continue;
 
@@ -117,6 +122,9 @@ public sealed partial class MapLoader
 						if ( data != null ) ClipMesh( mesh.Transform, data, volume, projector.ProjectOnBackfaces, triangles );
 					}
 				}
+				// A clipped polygon can emit several triangles at once. Trim only complete triangles.
+				if ( triangles.Count > MaxProjectorVertices )
+					triangles.RemoveRange( MaxProjectorVertices, triangles.Count - MaxProjectorVertices );
 			}
 			component.Enabled = true;
 		}
@@ -162,9 +170,10 @@ public sealed partial class MapLoader
 			positions[i] = transform.PointToWorld( UnrealMath.ToPosition( mesh.Vertices[i].Position ) );
 		foreach ( var section in mesh.Sections )
 		{
+			if ( output.Count >= MaxProjectorVertices ) break;
 			int end = section.FirstIndex + section.NumFaces * 3;
 			if ( end > mesh.Indices.Length ) continue;
-			for ( int i = section.FirstIndex; i < end; i += 3 )
+			for ( int i = section.FirstIndex; i < end && output.Count < MaxProjectorVertices; i += 3 )
 			{
 				int a = mesh.Indices[i];
 				int b = mesh.Indices[i + (mirror ? 2 : 1)];

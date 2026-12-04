@@ -97,7 +97,7 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 		}
 
 		NonuniformSkinning skinning = null;
-		if ( !import.Uniform && numBones is > 0 and <= byte.MaxValue )
+		if ( Graphics.IsAvailable && !import.Uniform && numBones is > 0 and <= byte.MaxValue )
 		{
 			string reference = "__ue2_scale_reference";
 			while ( skm.RefSkeleton.Any( bone => string.Equals( bone.Name, reference, StringComparison.OrdinalIgnoreCase ) ) )
@@ -109,6 +109,7 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 		// UE2 stores relative display factors. Scale the model's diameter by their
 		// reciprocals to supply switch distances to the s&box builder.
 		float diameter = MathF.Max( 1f, 2 * skm.BoundingSphere.Radius * UnrealMath.UnitScale );
+		diameter *= MathF.Max( MathF.Abs( meshScale.x ), MathF.Max( MathF.Abs( meshScale.y ), MathF.Abs( meshScale.z ) ) );
 		float distance = 0f;
 		int level = 1;
 		for ( ; level < Math.Min( 8, skm.Lods.Length ); level++ )
@@ -745,8 +746,8 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 						var bone = bones[b];
 						bool isRoot = bone.ParentIndex < 0 || bone.ParentIndex >= b;
 						var parent = isRoot || sourceRotations == null ? Rotation.Identity : sourceRotations[bone.ParentIndex];
-						var pos = SampleTrackPosition( track, targetTime, bone.Position, import, isRoot, parent );
-						var rot = SampleTrackRotation( track, targetTime, refRotations[b], isRoot, import.Rotation );
+						var pos = SampleTrackPosition( track, targetTime, bone.Position, import, isRoot, parent, trackDuration );
+						var rot = SampleTrackRotation( track, targetTime, refRotations[b], isRoot, import.Rotation, trackDuration );
 						framePose[b] = new Transform( pos, rot );
 						if ( sourceRotations != null )
 							sourceRotations[b] = isRoot ? import.Rotation.Inverse * rot : parent * rot;
@@ -763,7 +764,7 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 		}
 	}
 
-	static void FindKeyBracket( float[] times, int keyCount, float targetTime, out int k0, out int k1, out float alpha )
+	static void FindKeyBracket( float[] times, int keyCount, float targetTime, out int k0, out int k1, out float alpha, float trackDuration = 0f )
 	{
 		if ( keyCount <= 1 )
 		{
@@ -804,14 +805,15 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 		}
 
 		// Uniformly sampled keys when KeyTime is absent or mismatched
-		int i0 = Math.Clamp( (int)MathF.Floor( targetTime ), 0, keyCount - 1 );
+		float samplePos = trackDuration > 1e-6f && trackDuration != keyCount ? (targetTime / trackDuration) * keyCount : targetTime;
+		int i0 = Math.Clamp( (int)MathF.Floor( samplePos ), 0, keyCount - 1 );
 		int i1 = Math.Clamp( i0 + 1, 0, keyCount - 1 );
 		k0 = i0;
 		k1 = i1;
-		alpha = i0 == i1 ? 0f : Math.Clamp( targetTime - i0, 0f, 1f );
+		alpha = i0 == i1 ? 0f : Math.Clamp( samplePos - i0, 0f, 1f );
 	}
 
-	static Vector3 SampleTrackPosition( UnrealAnimTrack track, float targetTime, UVec3 fallback, MeshImport import, bool isRoot, Rotation parent )
+	static Vector3 SampleTrackPosition( UnrealAnimTrack track, float targetTime, UVec3 fallback, MeshImport import, bool isRoot, Rotation parent, float trackDuration )
 	{
 		Vector3 ConvertPos( UVec3 raw )
 		{
@@ -822,7 +824,7 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 		if ( n == 0 ) return ConvertPos( fallback );
 		if ( n == 1 ) return ConvertPos( track.KeyPos[0] );
 
-		FindKeyBracket( track.KeyTime, n, targetTime, out int k0, out int k1, out float alpha );
+		FindKeyBracket( track.KeyTime, n, targetTime, out int k0, out int k1, out float alpha, trackDuration );
 		var p0 = ConvertPos( track.KeyPos[k0] );
 		if ( k0 == k1 || alpha <= 1e-5f ) return p0;
 
@@ -830,7 +832,7 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 		return Vector3.Lerp( p0, p1, alpha );
 	}
 
-	static Rotation SampleTrackRotation( UnrealAnimTrack track, float targetTime, Rotation fallback, bool isRoot, Rotation meshRot )
+	static Rotation SampleTrackRotation( UnrealAnimTrack track, float targetTime, Rotation fallback, bool isRoot, Rotation meshRot, float trackDuration )
 	{
 		int n = track?.KeyQuat.Length ?? 0;
 		if ( n == 0 ) return fallback;
@@ -843,7 +845,7 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 
 		if ( n == 1 ) return ConvertQ( track.KeyQuat[0] );
 
-		FindKeyBracket( track.KeyTime, n, targetTime, out int k0, out int k1, out float alpha );
+		FindKeyBracket( track.KeyTime, n, targetTime, out int k0, out int k1, out float alpha, trackDuration );
 		var r0 = ConvertQ( track.KeyQuat[k0] );
 		if ( k0 == k1 || alpha <= 1e-5f ) return r0;
 

@@ -119,7 +119,7 @@ PS
 
 	CreateInputTexture2D( UeColor, Srgb, 8, "None", "_color", ",0/,0/0", Default4( 1.0, 1.0, 1.0, 1.0 ) );
 	CreateInputTexture2D( UeColor2, Srgb, 8, "None", "_color", ",0/,0/0", Default4( 1.0, 1.0, 1.0, 1.0 ) );
-	CreateInputTexture2D( UeMask, Linear, 8, "None", "_mask", ",0/,0/0", Default4( 1.0, 1.0, 1.0, 1.0 ) );
+	CreateInputTexture2D( UeMask, Srgb, 8, "None", "_mask", ",0/,0/0", Default4( 1.0, 1.0, 1.0, 1.0 ) );
 	CreateInputTexture2D( UeOpacity, Linear, 8, "None", "_trans", ",0/,0/0", Default4( 1.0, 1.0, 1.0, 1.0 ) );
 	CreateInputTexture2D( UeSelfIllum, Srgb, 8, "None", "_selfillum", ",0/,0/0", Default4( 0.0, 0.0, 0.0, 1.0 ) );
 	CreateInputTexture2D( UeSelfIllumMask, Linear, 8, "None", "_mask", ",0/,0/0", Default4( 1.0, 1.0, 1.0, 1.0 ) );
@@ -128,13 +128,14 @@ PS
 	#if S_MODULATE_BLEND
 		Texture2D g_tColor < Channel( RGBA, Box( UeColor ), Srgb ); OutputFormat( BC7 ); SrgbRead( false ); >;
 		Texture2D g_tColor2 < Channel( RGBA, Box( UeColor2 ), Srgb ); OutputFormat( BC7 ); SrgbRead( false ); >;
+		Texture2D g_tMask < Channel( RGBA, Box( UeMask ), Srgb ); OutputFormat( BC7 ); SrgbRead( false ); >;
 		Texture2D g_tSelfIllum < Channel( RGBA, Box( UeSelfIllum ), Srgb ); OutputFormat( BC7 ); SrgbRead( false ); >;
 	#else
 		Texture2D g_tColor < Channel( RGBA, Box( UeColor ), Srgb ); OutputFormat( BC7 ); SrgbRead( true ); >;
 		Texture2D g_tColor2 < Channel( RGBA, Box( UeColor2 ), Srgb ); OutputFormat( BC7 ); SrgbRead( true ); >;
+		Texture2D g_tMask < Channel( RGBA, Box( UeMask ), Srgb ); OutputFormat( BC7 ); SrgbRead( true ); >;
 		Texture2D g_tSelfIllum < Channel( RGBA, Box( UeSelfIllum ), Srgb ); OutputFormat( BC7 ); SrgbRead( true ); >;
 	#endif
-	Texture2D g_tMask < Channel( RGBA, Box( UeMask ), Linear ); OutputFormat( BC7 ); SrgbRead( false ); >;
 	Texture2D g_tOpacity < Channel( RGBA, Box( UeOpacity ), Linear ); OutputFormat( BC7 ); SrgbRead( false ); >;
 	Texture2D g_tSelfIllumMask < Channel( RGBA, Box( UeSelfIllumMask ), Linear ); OutputFormat( BC7 ); SrgbRead( false ); >;
 
@@ -234,6 +235,12 @@ PS
 
 	float4 CombineUeInputs( float4 primary, float4 secondary, float4 mask, float4 ops )
 	{
+		// The UE2 combiner operates on authored RGB, including the mask when used as color.
+		#if !S_MODULATE_BLEND
+			primary.rgb = SrgbLinearToGamma( saturate( primary.rgb ) );
+			secondary.rgb = SrgbLinearToGamma( saturate( secondary.rgb ) );
+			mask.rgb = SrgbLinearToGamma( saturate( mask.rgb ) );
+		#endif
 		float maskA = ops.z > 0.5 ? 1.0 - mask.a : mask.a;
 		float3 rgb = primary.rgb;
 		if ( ops.x == 1 ) rgb = secondary.rgb;
@@ -249,7 +256,22 @@ PS
 		else if ( ops.y == 2 ) alpha = saturate( primary.a + secondary.a );
 		else if ( ops.y == 3 ) alpha = primary.a;
 		else if ( ops.y == 4 ) alpha = secondary.a;
-		return float4( saturate( rgb * ops.w ), alpha );
+		rgb = saturate( rgb * ops.w );
+		#if !S_MODULATE_BLEND
+			rgb = SrgbGammaToLinear( rgb );
+		#endif
+		return float4( rgb, alpha );
+	}
+
+	float4 ApplyUeTint( float4 color, float4 tint )
+	{
+		#if S_MODULATE_BLEND
+			color.rgb *= tint.rgb;
+		#else
+			color.rgb *= SrgbGammaToLinear( saturate( tint.rgb ) );
+		#endif
+		color.a *= tint.a;
+		return color;
 	}
 
 	#if S_MATERIAL_GRAPH
@@ -277,6 +299,7 @@ PS
 	{
 		UeSurface surface = (UeSurface)0;
 		#if S_MATERIAL_GRAPH
+			if ( frame == 0 ) return surface;
 			float4 tint = UeUvRow( frame );
 			int4 inputs = (int4)UeUvRow( frame + 1 );
 			float4 specular = UeUvRow( frame + 2 );
@@ -295,10 +318,21 @@ PS
 			{
 				float3 highlight = EvaluateUeInput( (int)specular.x, uv, reflectWorld, false ).rgb;
 				float mask = specular.y == 0 ? 1.0 : EvaluateUeInput( (int)specular.y, uv, reflectWorld, true ).a;
-				surface.specular = saturate( highlight * mask * specular.z );
+				if ( specular.z > 1.5 && specular.w > 0.5 )
+				{
+					// UE2 ModulateSpecular2X blends the specular stage with 2x modulate over Diffuse
+					// in gamma space rather than adding an unlit specular pass.
+					float3 diffGamma = SrgbLinearToGamma( saturate( color.rgb ) );
+					float3 specGamma = SrgbLinearToGamma( saturate( highlight ) );
+					color.rgb = SrgbGammaToLinear( saturate( diffGamma * lerp( 1.0.xxx, specGamma * 2.0, mask ) ) );
+				}
+				else
+				{
+					surface.specular = saturate( highlight * mask * specular.z );
+				}
 			}
-			surface.color = color * tint;
 		#else
+			float4 tint = g_vTintColor;
 			float4 color = SampleUeTexture( g_tColor, uv, 0 );
 			if ( g_vCombineOps.x >= 0 )
 			{
@@ -314,8 +348,8 @@ PS
 				if ( g_flHasSelfIllumMask > 0.5 )
 					surface.emission *= SampleUeTexture( g_tSelfIllumMask, uv, 5 ).a;
 			}
-			surface.color = color * g_vTintColor;
 		#endif
+		surface.color = ApplyUeTint( color, tint );
 		return surface;
 	}
 

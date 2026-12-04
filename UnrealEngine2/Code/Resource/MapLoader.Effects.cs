@@ -83,7 +83,7 @@ public sealed partial class MapLoader
 				foreach ( var sk in sub.SizeScale )
 					sizeKeys.Add( new UeSizeKey { Time = sk.RelativeTime, Size = sk.RelativeSize } );
 
-				float sizeUnits = sub.ClassName == "MeshEmitter" ? 1f : UnrealMath.UnitScale;
+				float sizeUnits = string.Equals( sub.ClassName, "MeshEmitter", StringComparison.OrdinalIgnoreCase ) ? 1f : UnrealMath.UnitScale;
 				subs.Add( new UeSubEmitter
 				{
 					ClassName = sub.ClassName,
@@ -106,6 +106,10 @@ public sealed partial class MapLoader
 					StartSpinMax = sub.StartSpinMax,
 					SpinsPerSecondMin = sub.SpinsPerSecondMin,
 					SpinsPerSecondMax = sub.SpinsPerSecondMax,
+					StartSpin3DMin = UnrealMath.ToScale( sub.StartSpin3DMin ),
+					StartSpin3DMax = UnrealMath.ToScale( sub.StartSpin3DMax ),
+					SpinsPerSecond3DMin = UnrealMath.ToScale( sub.SpinsPerSecond3DMin ),
+					SpinsPerSecond3DMax = UnrealMath.ToScale( sub.SpinsPerSecond3DMax ),
 					Disabled = sub.Disabled,
 					Acceleration = UnrealMath.ToPosition( sub.Acceleration ),
 					LifetimeMin = sub.LifetimeMin,
@@ -217,7 +221,7 @@ public sealed partial class MapLoader
 				if ( !timedEvents.TryGetValue( key, out var sound ) )
 				{
 					// Keep timed SoundGroup playback using the event's per-play sample selection.
-					var samples = emitter.Sound.ClassName == "SoundGroup"
+					var samples = string.Equals( emitter.Sound.ClassName, "SoundGroup", StringComparison.OrdinalIgnoreCase )
 						? Host.GetNotifySoundPaths( pkg, emitter.Sound ).Select( SoundFile.Load ).Where( s => s != null && !s.IsError ).ToList()
 						: new List<SoundFile>();
 					if ( samples.Count == 0 && Host.GetOrCreateSound( pkg, emitter.Sound, false ) is { IsError: false } sample ) samples.Add( sample );

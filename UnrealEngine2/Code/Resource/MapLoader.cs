@@ -39,7 +39,7 @@ public sealed partial class MapLoader : SceneLoader<UnrealEngine2Mount>
 		_generatedMaterials.Clear();
 		_generatedTextures.Clear();
 
-		var pkg = Host.LoadPackageByPath( _relPath, _mapName );
+		var pkg = Host.LoadPackageFull( _relPath, _mapName );
 		var level = UnrealLevel.Read( pkg, Host.Actors, null, type =>
 			Host.TryResolveObject( pkg, type, ".u", out var owner, out var cls, expectedClass: "Class" )
 				? owner.ResolveRef( cls.Index + 1 ) : default );
@@ -59,7 +59,7 @@ public sealed partial class MapLoader : SceneLoader<UnrealEngine2Mount>
 
 		BuildWorldBsp( pkg, level.WorldBsp, level.SkyZone, onlySkyZone: false, parent: null, lightMaps );
 		var terrainReceivers = level.Projectors.Any( p => p.ProjectTerrain ) ? new List<ProjectorTerrain>() : null;
-		var meshReceivers = level.Projectors.Any( p => p.ProjectStaticMesh && p.Fov > 0 ) ? new List<ProjectorMesh>() : null;
+		var meshReceivers = level.Projectors.Any( p => p.ProjectStaticMesh ) ? new List<ProjectorMesh>() : null;
 		BuildTerrains( pkg, level.Terrains, terrainReceivers, probeSamples );
 		BuildStaticMeshes( pkg, level.StaticMeshes, level.SkyZone, onlySkyZone: false, parent: null, meshReceivers, ambientSoundOwners, probeSamples );
 		BuildBlockingVolumes( pkg, level.BlockingVolumes );
@@ -88,8 +88,9 @@ public sealed partial class MapLoader : SceneLoader<UnrealEngine2Mount>
 				? TextureLoader.BuildTexture( image.Package, image.Export, $"ue2thumb/{_mapName.ToLowerInvariant()}" )
 				: null;
 		}
-		catch
+		catch ( Exception ex )
 		{
+			Log.Trace( $"Skipping thumbnail for {_mapName}: {ex.Message}" );
 			return null;
 		}
 
@@ -146,7 +147,7 @@ public sealed partial class MapLoader : SceneLoader<UnrealEngine2Mount>
 		var skyLightMaps = BuildBspLightMaps( level, onlySkyZone: true, probeSamples: null );
 		BuildWorldBsp( pkg, level.WorldBsp, sky, onlySkyZone: true, parent: skyRoot, skyLightMaps );
 		BuildStaticMeshes( pkg, level.StaticMeshes, sky, onlySkyZone: true, parent: skyRoot );
-		BuildSkyLights( level.Lights, sky, skyRoot );
+		BuildSkyLights( sky, skyRoot );
 		BuildEmitters( pkg, level.Emitters, level.BeamTargets, sky, onlySkyZone: true, parent: skyRoot );
 	}
 }

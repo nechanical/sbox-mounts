@@ -4,11 +4,19 @@ void SelectUeFrame( int node, out int current, out int previous, out float mix )
 	uint header = -node;
 	float4 timing = UeUvRow( header );
 	uint count = (uint)timing.x;
+	if ( count == 0 )
+	{
+		current = 0;
+		previous = 0;
+		mix = 1.0;
+		return;
+	}
 	float time = timing.w > 0.5 ? 0.0 : max( 0.0, g_flTime );
 	if ( timing.y > 0.0 )
 	{
 		if ( timing.z < 0.0 ) time = min( time, timing.y );
-		else if ( time >= timing.y ) time = timing.z + fmod( time - timing.z, timing.y - timing.z );
+		else if ( time >= timing.y && timing.y > timing.z ) time = timing.z + fmod( time - timing.z, timing.y - timing.z );
+		else if ( time >= timing.y ) time = timing.y;
 	}
 
 	uint low = 0, high = count - 1;
@@ -91,7 +99,11 @@ float4 SampleGraphTexture( int node, float4 input, float2 uv, float3 reflectWorl
 		linear = true;
 	#endif
 	if ( input.x == 2.0 )
-		return Bindless::GetTextureCube( index + (linear ? 0 : 1) ).Sample( g_sUeClampClamp, float3( uv, environment.z ) );
+	{
+		float4 cubeSample = Bindless::GetTextureCube( index ).Sample( g_sUeClampClamp, float3( uv, environment.z ) );
+		if ( !linear ) cubeSample.rgb = SrgbGammaToLinear( saturate( cubeSample.rgb ) );
+		return cubeSample;
+	}
 	if ( linear ) return SampleClamped( Bindless::GetTexture2D( index ), uv, (uint)input.w );
 	return SampleClamped( Bindless::GetTexture2DSrgb( index ), uv, (uint)input.w );
 }
@@ -150,7 +162,7 @@ float4 EvaluateUeInput( int node, float2 uv, float3 reflectWorld, bool linear )
 			{
 				if ( step == 0 ) { child = (int)input.y; descend = true; }
 				else if ( step == 1 ) { first = value; child = (int)input.z; descend = true; }
-				else if ( step == 2 ) { second = value; child = (int)input.w; childLinear = true; descend = true; }
+				else if ( step == 2 ) { second = value; child = (int)input.w; descend = true; }
 				else value = CombineUeInputs( first, second, value, UeUvRow( node + 1 ) );
 			}
 			else
@@ -160,7 +172,7 @@ float4 EvaluateUeInput( int node, float2 uv, float3 reflectWorld, bool linear )
 				else
 				{
 					if ( step == 2 ) value = float4( first.rgb, value.a );
-					value *= UeUvRow( node + 1 );
+					value = ApplyUeTint( value, UeUvRow( node + 1 ) );
 				}
 			}
 		}

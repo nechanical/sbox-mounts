@@ -45,7 +45,7 @@ public sealed partial class MapLoader
 			if ( MathF.Abs( sx ) < 1e-4f || MathF.Abs( sy ) < 1e-4f || MathF.Abs( sz ) < 1e-4f )
 				continue;
 
-			bool skeletal = sm.MeshRef.ClassName == "SkeletalMesh";
+			bool skeletal = string.Equals( sm.MeshRef.ClassName, "SkeletalMesh", StringComparison.OrdinalIgnoreCase );
 			bool hasOverrides = sm.SkinOverrides != null && sm.SkinOverrides.Length > 0
 				&& sm.SkinOverrides.Any( s => !s.IsNull );
 			bool negativeDet = (sx * sy * sz) < 0f;
@@ -59,6 +59,8 @@ public sealed partial class MapLoader
 			var pivotOffset = -UnrealMath.ToPosition( sm.PrePivot ) * scale;
 			var meshRot = UnrealMath.ToRotation( sm.Rotation );
 			var meshPos = UnrealMath.ToPosition( sm.Location ) + meshRot * pivotOffset;
+			var worldTransform = new Transform( meshPos, meshRot, scale );
+			bool receivesProjectors = projectorReceivers != null && !onlySkyZone && !sm.Hidden && !skeletal && actorRoot == null;
 
 			bool didBatchVisual = false;
 			if ( batchVisual
@@ -69,14 +71,14 @@ public sealed partial class MapLoader
 				{
 					didBatchVisual = AppendBakedStaticMesh( pkg, bMeshPkg, sm, meshData, meshPos, meshRot, scale, negativeDet,
 						bakedBatches, onlySkyZone ? null : probeSamples );
+					if ( didBatchVisual && !wantsCollision && !hasAmbientOwner )
+					{
+						if ( receivesProjectors )
+							projectorReceivers.Add( new ProjectorMesh( sm, worldTransform, ProjectorMeshBounds( meshData, worldTransform ) ) );
+						continue;
+					}
 				}
 			}
-
-			// Skip loading/creating an individual GameObject when visual was batched and no collision/owner/projector needs it
-			bool needsModel = !didBatchVisual || wantsCollision
-				|| (projectorReceivers != null && !onlySkyZone && !sm.Hidden && actorRoot == null);
-			if ( !needsModel )
-				continue;
 
 			bool individualBaked = hasBakedColors && !didBatchVisual;
 			var lighting = new MaterialOverrides( Unlit: sm.Unlit, AmbientGlow: sm.AmbientGlow / 255f, VertexLighting: individualBaked );
@@ -131,12 +133,8 @@ public sealed partial class MapLoader
 			if ( model == null || model == Model.Error )
 				continue;
 
-			var worldTransform = new Transform( meshPos, meshRot, scale );
-			if ( projectorReceivers != null && !onlySkyZone && !sm.Hidden && !skeletal && sm.GameplayActor?.Properties.GetBool( "bMovable" ) != true && actorRoot == null )
+			if ( receivesProjectors )
 				projectorReceivers.Add( new ProjectorMesh( sm, worldTransform, model.Bounds.Transform( worldTransform ) ) );
-
-			if ( didBatchVisual && !wantsCollision && !hasAmbientOwner )
-				continue;
 
 			var go = actorRoot;
 			if ( actorRoot == null )
@@ -149,6 +147,7 @@ public sealed partial class MapLoader
 			{
 				// Rotate the actor around its UE hinge. Only the mesh origin is offset.
 				go = new GameObject( true, "Mesh" ) { Parent = actorRoot, LocalPosition = pivotOffset, LocalRotation = Rotation.Identity };
+				CopyInteractiveTags( actorRoot, go );
 			}
 			go.LocalScale = scale;
 
@@ -199,6 +198,7 @@ public sealed partial class MapLoader
 
 				void AddCollider( GameObject owner, Model shape, bool lines, bool hulls )
 				{
+					if ( actorRoot != null && owner != go ) CopyInteractiveTags( actorRoot, owner );
 					UeCollision.SetExtentTags( owner, lines, hulls );
 					var col = owner.AddComponent<ModelCollider>( false );
 					col.Model = shape;
@@ -383,6 +383,35 @@ public sealed partial class MapLoader
 	static GameObject CollisionChild( GameObject parent, string name )
 		=> new GameObject( true, name ) { Parent = parent, LocalTransform = global::Transform.Zero, IsStatic = parent.IsStatic };
 
+	static BBox ProjectorMeshBounds( UnrealStaticMeshData mesh, Transform transform )
+	{
+		var box = mesh.BoundingBox;
+		if ( box.IsValid != 0 )
+		{
+			var a = UnrealMath.ToPosition( box.Min );
+			var b = UnrealMath.ToPosition( box.Max );
+			return new BBox( Vector3.Min( a, b ), Vector3.Max( a, b ) ).Transform( transform );
+		}
+
+		var min = new Vector3( float.MaxValue );
+		var max = new Vector3( float.MinValue );
+		foreach ( var vertex in mesh.Vertices )
+		{
+			var point = transform.PointToWorld( UnrealMath.ToPosition( vertex.Position ) );
+			min = Vector3.Min( min, point );
+			max = Vector3.Max( max, point );
+		}
+		return new BBox( min, max );
+	}
+
+	static readonly string[] InteractiveTags = [ "ue2_mover", "kf_door", "kf_trader_door", "kf_destructible", "kf_glass" ];
+
+	static void CopyInteractiveTags( GameObject actor, GameObject child )
+	{
+		foreach ( var tag in InteractiveTags )
+			if ( actor.Tags.Has( tag ) ) child.Tags.Add( tag );
+	}
+
 	static GameObject PlaceActor( UnrealMapActor actor, GameObject parent )
 	{
 		return new GameObject( true, actor.Name )
@@ -442,7 +471,8 @@ public sealed partial class MapLoader
 		mover.InitialKey = Math.Clamp( p.GetInt( "KeyNum" ), 0, slots - 1 );
 		int lastKey = Math.Max( mover.InitialKey, mover.NumKeys - 1 );
 		foreach ( var prop in p )
-			if ( prop.Name is "KeyPos" or "KeyRot" && prop.ArrayIndex < slots )
+			if ( prop.ArrayIndex < slots && (prop.Name.Equals( "KeyPos", StringComparison.OrdinalIgnoreCase )
+				|| prop.Name.Equals( "KeyRot", StringComparison.OrdinalIgnoreCase )) )
 				lastKey = Math.Max( lastKey, prop.ArrayIndex );
 		for ( int i = 0; i <= lastKey; i++ )
 		{
@@ -461,8 +491,13 @@ public sealed partial class MapLoader
 
 		string SoundPath( string field )
 		{
-			var reference = pkg.ResolveRef( p.GetInt( field ) );
-			return Host.TryGetSoundMountPath( reference, loop: false, out var path ) ? path : p.GetString( field, "" );
+			var prop = p.Find( field );
+			if ( prop == null || prop.IntValue == 0 ) return p.GetString( field, "" );
+			var owner = prop.SourcePackage ?? pkg;
+			var reference = owner.ResolveRef( prop.IntValue );
+			if ( Host.TryGetSoundMountPath( reference, loop: false, out var path ) ) return path;
+			var first = Host.GetNotifySoundPaths( owner, reference ).FirstOrDefault();
+			return !string.IsNullOrEmpty( first ) ? first : p.GetString( field, "" );
 		}
 	}
 
@@ -535,7 +570,9 @@ public sealed partial class MapLoader
 		string MusicPath( string song )
 		{
 			if ( string.IsNullOrWhiteSpace( song ) ) return "";
-			string file = song.Trim().ToLowerInvariant();
+			song = song.Trim();
+			if ( song.Equals( "None", StringComparison.OrdinalIgnoreCase ) ) return "";
+			string file = song.ToLowerInvariant();
 			if ( !file.EndsWith( ".ogg" ) ) file += ".ogg";
 			return $"mount://{Host.Ident}/music/{file}.vsnd";
 		}

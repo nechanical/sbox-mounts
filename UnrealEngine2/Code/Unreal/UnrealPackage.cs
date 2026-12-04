@@ -55,6 +55,8 @@ public sealed class UnrealPackage
 
 	readonly byte[] _data;
 	readonly Func<int, int, byte[]> _rangeReader;
+	readonly Dictionary<string, List<UnrealExport>> _exportsByFullName = new( StringComparer.OrdinalIgnoreCase );
+	readonly Dictionary<string, List<UnrealExport>> _exportsByObjectName = new( StringComparer.OrdinalIgnoreCase );
 
 	public bool HasInMemoryBuffer => _data != null && _data.Length > 0;
 	public bool IsTripwire => Signature == TripwireSignature || LicenseeVersion == 29;
@@ -221,8 +223,18 @@ public sealed class UnrealPackage
 	{
 		for ( int i = 0; i < Exports.Length; i++ )
 		{
-			Exports[i].ClassName = ResolveObjectName( Exports[i].ClassIndex ) ?? "Class";
-			Exports[i].FullName = GetObjectPath( i + 1 );
+			var export = Exports[i];
+			export.ClassName = ResolveObjectName( export.ClassIndex ) ?? "Class";
+			export.FullName = GetObjectPath( i + 1 );
+			AddToIndex( _exportsByFullName, export.FullName, export );
+			AddToIndex( _exportsByObjectName, export.ObjectName, export );
+		}
+
+		static void AddToIndex( Dictionary<string, List<UnrealExport>> index, string name, UnrealExport export )
+		{
+			if ( !index.TryGetValue( name, out var matches ) )
+				index[name] = matches = new( 1 );
+			matches.Add( export );
 		}
 	}
 
@@ -315,6 +327,8 @@ public sealed class UnrealPackage
 
 	public UnrealExport FindExport( string nameOrPath, string expectedClass = null, Func<string, bool> classPredicate = null )
 	{
+		if ( nameOrPath == null ) return null;
+
 		bool MatchesClass( UnrealExport e )
 		{
 			if ( expectedClass != null && !string.Equals( e.ClassName, expectedClass, StringComparison.OrdinalIgnoreCase ) )
@@ -324,30 +338,24 @@ public sealed class UnrealPackage
 			return true;
 		}
 
-		// 1. Exact FullName match with class filter
-		for ( int i = 0; i < Exports.Length; i++ )
+		// Exact paths take precedence, and each bucket preserves export order.
+		if ( _exportsByFullName.TryGetValue( nameOrPath, out var fullMatches ) )
 		{
-			var e = Exports[i];
-			if ( !MatchesClass( e ) ) continue;
-			if ( string.Equals( e.FullName, nameOrPath, StringComparison.OrdinalIgnoreCase ) )
-				return e;
+			foreach ( var export in fullMatches )
+				if ( MatchesClass( export ) ) return export;
 		}
 
-		// 2. Short ObjectName match ONLY when unique among compatible exports
+		// A short name must be unique among compatible exports.
+		if ( !_exportsByObjectName.TryGetValue( nameOrPath, out var shortMatches ) ) return null;
 		UnrealExport unique = null;
-		int matches = 0;
-		for ( int i = 0; i < Exports.Length; i++ )
+		foreach ( var export in shortMatches )
 		{
-			var e = Exports[i];
-			if ( !MatchesClass( e ) ) continue;
-			if ( string.Equals( e.ObjectName, nameOrPath, StringComparison.OrdinalIgnoreCase ) )
-			{
-				unique = e;
-				matches++;
-			}
+			if ( !MatchesClass( export ) ) continue;
+			if ( unique != null ) return null;
+			unique = export;
 		}
 
-		return matches == 1 ? unique : null;
+		return unique;
 	}
 
 	/// <summary>

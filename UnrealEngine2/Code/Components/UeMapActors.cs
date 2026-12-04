@@ -154,6 +154,10 @@ public sealed class UeSubEmitter
 	public float StartSpinMax { get; set; }
 	public float SpinsPerSecondMin { get; set; }
 	public float SpinsPerSecondMax { get; set; }
+	public Vector3 StartSpin3DMin { get; set; }
+	public Vector3 StartSpin3DMax { get; set; }
+	public Vector3 SpinsPerSecond3DMin { get; set; }
+	public Vector3 SpinsPerSecond3DMax { get; set; }
 	public bool Disabled { get; set; }
 	public Vector3 Acceleration { get; set; }
 	public float LifetimeMin { get; set; } = 4f;

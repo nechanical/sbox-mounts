@@ -211,7 +211,7 @@ public static class UnrealTexture
 				{
 					_ = r.ReadLazySkipOffset();
 					int dataLen = r.ReadCompactIndex();
-					if ( dataLen < 0 || dataLen + 10 > r.Remaining )
+					if ( r.Remaining < 10 || dataLen < 0 || dataLen > r.Remaining - 10 )
 						break;
 
 					byte[] data = dataLen > 0 ? r.ReadBytes( dataLen ) : Array.Empty<byte>();
@@ -497,17 +497,22 @@ public static class UnrealTexture
 		// TexCoordSource, OpacityModifier, MaterialSwitch, MaterialSequence, FadeColor, etc.
 		var inner = RefOf( "Material" );
 		if ( inner.IsNull ) inner = RefOf( "Diffuse" );
-		if ( inner.IsNull )
+		bool materialSwitch = cls.Equals( "MaterialSwitch", StringComparison.OrdinalIgnoreCase );
+		if ( inner.IsNull || materialSwitch )
 		{
 			var mats = props.Find( "Materials" );
 			if ( mats != null )
 			{
 				var arr = UnrealProperties.ReadObjectRefArray( mats, r );
-				if ( arr.Length > 0 ) inner = pkg.ResolveRef( arr[0] );
+				if ( arr.Length > 0 )
+				{
+					int current = materialSwitch ? props.GetInt( "Current", 0 ) : 0;
+					inner = pkg.ResolveRef( arr[Math.Clamp( current, 0, arr.Length - 1 )] );
+				}
 			}
 		}
 		UnrealMaterialSequence sequence = null;
-		if ( cls == "MaterialSequence" )
+		if ( cls.Equals( "MaterialSequence", StringComparison.OrdinalIgnoreCase ) )
 		{
 			var items = UnrealProperties.ReadStructArray( props.Find( "SequenceItems" ), r, pkg )
 				.Select( item => new UnrealSequenceItem( pkg.ResolveRef( item.GetInt( "Material" ) ),
@@ -523,6 +528,10 @@ public static class UnrealTexture
 		{
 			ClassName = cls,
 			DiffuseRef = inner,
+			OpacityRef = cls.Equals( "OpacityModifier", StringComparison.OrdinalIgnoreCase ) ? RefOf( "Opacity" ) : default,
+			ConstantColor = cls.Equals( "FadeColor", StringComparison.OrdinalIgnoreCase )
+				? (props.Find( "Color1" ) ?? props.Find( "Color2" ))?.ColorValue ?? new UColor( 255, 255, 255, 255 )
+				: null,
 			Sequence = sequence,
 			FallbackRef = fallback,
 			TwoSided = props.GetBool( "TwoSided" ) || props.GetBool( "bTwoSided" ),

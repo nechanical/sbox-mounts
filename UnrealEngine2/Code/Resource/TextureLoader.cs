@@ -130,8 +130,17 @@ public sealed class TextureLoader( string packageRelPath, string packageName, st
 		// UE2 stores faces in D3D cube order (+X, -X, +Y, -Y, +Z, -Z).
 		// The s&box builder takes six faces per level, with the smallest mip first.
 		levels.Reverse();
+		int totalBytes = 0;
+		foreach ( var level in levels ) totalBytes += level.Length;
+		var packed = new byte[totalBytes];
+		int cursor = 0;
+		foreach ( var level in levels )
+		{
+			Buffer.BlockCopy( level, 0, packed, cursor, level.Length );
+			cursor += level.Length;
+		}
 		return Texture.CreateCube( size, size, imageFormat ).WithName( resourceName )
-			.WithMips( levels.Count ).WithStaticUsage().WithData( levels.SelectMany( level => level ).ToArray() ).Finish();
+			.WithMips( levels.Count ).WithStaticUsage().WithData( packed ).Finish();
 	}
 
 	// The engine reads every block of a mip, so one stored short is completed with empty blocks.

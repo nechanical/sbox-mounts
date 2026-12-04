@@ -93,7 +93,11 @@ PS
 
 	SamplerState g_sClamp < Filter( BILINEAR ); AddressU( CLAMP ); AddressV( CLAMP ); >;
 	SamplerState g_sWrap < Filter( BILINEAR ); AddressU( WRAP ); AddressV( WRAP ); >;
-	Texture2D g_tColor < Attribute( "BaseTexture" ); SrgbRead( true ); >;
+	#if S_BLEND_MODE >= 3
+		Texture2D g_tColor < Attribute( "BaseTexture" ); SrgbRead( false ); >;
+	#else
+		Texture2D g_tColor < Attribute( "BaseTexture" ); SrgbRead( true ); >;
+	#endif
 	bool g_bTiledBeam < Attribute( "TiledBeam" ); Default( 0 ); >;
 
 	float4 MainPs( PS_INPUT i ) : SV_Target0
@@ -112,7 +116,11 @@ PS
 			feather = saturate( distance( sceneWs, i.vPositionWs ) / i.vExtra.y );
 		}
 
-		float3 tintRgb = SrgbGammaToLinear( i.vColor.rgb );
+		#if S_BLEND_MODE >= 3
+			float3 tintRgb = i.vColor.rgb;
+		#else
+			float3 tintRgb = SrgbGammaToLinear( i.vColor.rgb );
+		#endif
 		float tintA = i.vColor.a * feather;
 		float fogT = g_bFogEnabled ? Fog::Transmittance( i.vPositionWs, i.vPositionPs.xy ) : 1.0;
 

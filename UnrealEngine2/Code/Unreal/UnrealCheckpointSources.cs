@@ -21,12 +21,12 @@ internal static class UnrealCheckpointSources
 	{
 		var result = new Dictionary<string, List<UnrealCheckpointSource>>( StringComparer.OrdinalIgnoreCase );
 		foreach ( var volume in volumes )
-			if ( volume.Role.Type == "KF_StoryCheckPointVolume" && !string.IsNullOrEmpty( volume.Actor.Tag ) )
+			if ( string.Equals( volume.Role.Type, "KF_StoryCheckPointVolume", StringComparison.OrdinalIgnoreCase ) && !string.IsNullOrEmpty( volume.Actor.Tag ) )
 				result.TryAdd( volume.Actor.Tag, new() );
 		if ( result.Count == 0 ) return result;
 
 		var initialEvents = ReadMatchStartEvents( pkg, actors );
-		foreach ( var export in actors.Where( e => e.ClassName == "KF_StoryObjective" && e.SerialSize > 0 ) )
+		foreach ( var export in actors.Where( e => e.ClassName.Equals( "KF_StoryObjective", StringComparison.OrdinalIgnoreCase ) && e.SerialSize > 0 ) )
 		{
 			var reader = pkg.CreateExportReader( export );
 			var properties = pkg.ReadObjectHeader( reader, export );
@@ -47,7 +47,8 @@ internal static class UnrealCheckpointSources
 		if ( properties.Find( "Copy_SuccessConditions_From" ) != null || properties.Find( "Copy_FailureConditions_From" ) != null ) return false;
 		if ( UnrealProperties.ReadObjectRefArray( properties.Find( "FailureConditions" ), reader ).Length > 0 ) return false;
 		var conditions = UnrealProperties.ReadObjectRefArray( properties.Find( "SuccessConditions" ), reader );
-		if ( conditions.Length != 1 || pkg.ResolveRef( conditions[0] ).LocalExport is not { ClassName: "ObjCondition_WaveCounter" } counter ) return false;
+		if ( conditions.Length != 1 || pkg.ResolveRef( conditions[0] ).LocalExport is not { } counter
+			|| !counter.ClassName.Equals( "ObjCondition_WaveCounter", StringComparison.OrdinalIgnoreCase ) ) return false;
 		var settings = pkg.ReadObjectHeader( pkg.CreateExportReader( counter ), counter );
 		return settings.GetBool( "bUseCurrentWave", true ) && settings.GetBool( "bSumOfAllCycles", true );
 	}
@@ -55,7 +56,7 @@ internal static class UnrealCheckpointSources
 	static HashSet<string> ReadMatchStartEvents( UnrealPackage pkg, IEnumerable<UnrealExport> actors )
 	{
 		var events = new HashSet<string>( StringComparer.OrdinalIgnoreCase ) { "MatchInProgress" };
-		foreach ( var export in actors.Where( e => e.ClassName == "KF_DialogueSpot" && e.SerialSize > 0 ) )
+		foreach ( var export in actors.Where( e => e.ClassName.Equals( "KF_DialogueSpot", StringComparison.OrdinalIgnoreCase ) && e.SerialSize > 0 ) )
 		{
 			var reader = pkg.CreateExportReader( export );
 			var properties = pkg.ReadObjectHeader( reader, export );
@@ -74,7 +75,7 @@ internal static class UnrealCheckpointSources
 		// Some maps put a countdown between the prologue and the opening wave. Follow
 		// only event waits and the straight path through timer and HUD-message actions.
 		var startupSignals = new HashSet<string>( events, StringComparer.OrdinalIgnoreCase );
-		foreach ( var export in actors.Where( e => e.ClassName == "ScriptedTrigger" && e.SerialSize > 0 ) )
+		foreach ( var export in actors.Where( e => e.ClassName.Equals( "ScriptedTrigger", StringComparison.OrdinalIgnoreCase ) && e.SerialSize > 0 ) )
 		{
 			var reader = pkg.CreateExportReader( export );
 			var properties = pkg.ReadObjectHeader( reader, export );

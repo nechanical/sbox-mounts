@@ -118,6 +118,7 @@ public sealed class UnrealStaticMeshPlacement
 {
 	public string Name { get; init; }
 	public string ClassName { get; init; }
+	public string Tag { get; init; }
 	public UnrealMapActor GameplayActor { get; init; }
 	public UnrealObjectRef MeshRef { get; init; }
 	public string InitialAnimation { get; init; }
@@ -329,6 +330,10 @@ public sealed class UnrealSubEmitter
 	public float StartSpinMax { get; init; }
 	public float SpinsPerSecondMin { get; init; }
 	public float SpinsPerSecondMax { get; init; }
+	public UVec3 StartSpin3DMin { get; init; }
+	public UVec3 StartSpin3DMax { get; init; }
+	public UVec3 SpinsPerSecond3DMin { get; init; }
+	public UVec3 SpinsPerSecond3DMax { get; init; }
 	public bool Disabled { get; init; }
 	public UVec3 Acceleration { get; init; }
 	public float LifetimeMin { get; init; } = 4f;
@@ -481,7 +486,7 @@ public static class UnrealLevel
 			if ( !classes.TryGetValue( exp.ClassIndex, out var cls ) )
 				classes[exp.ClassIndex] = cls = UnrealActorClass.Resolve( table, pkg.ResolveRef( exp.ClassIndex ), exp.ClassName, resolveSuper, resolveClass, templates );
 			if ( cls.Kind == null && actorIndices == null ) continue;
-			var actor = ReadMapActor( pkg, exp );
+			var (actor, reader) = ReadMapActor( pkg, exp );
 			var beamTag = actor.Properties.GetString( "Tag" );
 			if ( !string.IsNullOrEmpty( beamTag ) && !beamTag.Equals( exp.ClassName, StringComparison.OrdinalIgnoreCase ) && !beamTag.Equals( "None", StringComparison.OrdinalIgnoreCase ) )
 			{
@@ -492,10 +497,10 @@ public static class UnrealLevel
 			if ( cls.Kind == null ) continue;
 			actor = actor with { Spec = table.Find( exp.ClassName ), SceneTag = cls.Spec?.Tag };
 			cls.ApplyDefaults( actor.Properties );
-			if ( ReadAmbientSoundActor( pkg, exp, actor.Properties ) is { } sound ) ambientSounds.Add( sound );
+			if ( ReadAmbientSoundActor( pkg, exp, reader, actor.Properties ) is { } sound ) ambientSounds.Add( sound );
 			if ( cls.Role is { } role )
 			{
-				if ( ReadBrushVolume( pkg, exp, actor, role ) is { } volume )
+				if ( ReadBrushVolume( pkg, reader, actor, role ) is { } volume )
 					(role.Blocks ? blockingVolumes : gameplayVolumes).Add( volume );
 				continue;
 			}
@@ -510,7 +515,7 @@ public static class UnrealLevel
 				case UnrealActorKind.Destructible:
 				case UnrealActorKind.Glass:
 				{
-					var sm = ReadStaticMeshActor( pkg, exp, actor, cls );
+					var sm = ReadStaticMeshActor( pkg, exp, reader, actor, cls );
 					if ( sm != null ) staticMeshes.Add( sm );
 					break;
 				}
@@ -536,21 +541,21 @@ public static class UnrealLevel
 
 				case UnrealActorKind.PlayerStart:
 				{
-					var ps = ReadPlayerStart( pkg, exp );
+					var ps = ReadPlayerStart( exp, actor.Properties );
 					if ( ps != null ) playerStarts.Add( ps );
 					break;
 				}
 
 				case UnrealActorKind.Terrain:
 				{
-					var terrain = ReadTerrainActor( pkg, exp );
+					var terrain = ReadTerrainActor( pkg, exp, reader, actor.Properties );
 					if ( terrain != null ) terrains.Add( terrain );
 					break;
 				}
 
 				case UnrealActorKind.Zone:
 				{
-					if ( exp.ClassName == "LevelInfo" && !string.IsNullOrWhiteSpace( actor.Properties.GetString( "Song" ) ) )
+					if ( exp.ClassName.Equals( "LevelInfo", StringComparison.OrdinalIgnoreCase ) && !string.IsNullOrWhiteSpace( actor.Properties.GetString( "Song" ) ) )
 						levelMusic = actor;
 					zoneFogs.Add( ParseZoneFog( exp, actor.Properties ) );
 					break;
@@ -558,13 +563,13 @@ public static class UnrealLevel
 
 				case UnrealActorKind.SkyZone:
 				{
-					skyZone ??= ReadSkyZone( pkg, exp );
+					skyZone ??= ReadSkyZone( exp, actor.Properties );
 					break;
 				}
 
 				case UnrealActorKind.Emitter:
 				{
-					var em = ReadEmitterActor( pkg, exp, actor.Properties );
+					var em = ReadEmitterActor( pkg, exp, reader, actor.Properties );
 					if ( em != null ) emitters.Add( em );
 					break;
 				}
@@ -729,20 +734,20 @@ public static class UnrealLevel
 
 					int modelRef = r.ReadCompactIndex();
 					var resolved = pkg.ResolveRef( modelRef );
-					if ( resolved.IsLocal && resolved.LocalExport != null && resolved.LocalExport.ClassName == "Model" )
+					if ( resolved.IsLocal && resolved.LocalExport != null && resolved.LocalExport.ClassName.Equals( "Model", StringComparison.OrdinalIgnoreCase ) )
 						return (resolved.LocalExport, actorIndices);
 				}
 			}
-			catch
+			catch ( Exception ex )
 			{
-				// Fallback below
+				Log.Trace( $"Failed reading level references for {pkg.PackageName}.{lvl.FullName}: {ex.Message}" );
 			}
 		}
 
 		UnrealExport best = null;
 		foreach ( var e in pkg.Exports )
 		{
-			if ( e.ClassName == "Model" && (best == null || e.SerialSize > best.SerialSize) )
+			if ( e.ClassName.Equals( "Model", StringComparison.OrdinalIgnoreCase ) && (best == null || e.SerialSize > best.SerialSize) )
 				best = e;
 		}
 		return (best, actorIndices);
@@ -989,8 +994,9 @@ public static class UnrealLevel
 					}
 				}
 			}
-			catch
+			catch ( Exception ex )
 			{
+				Log.Trace( $"Failed reading BSP lighting for {pkg.PackageName}.{export.FullName}: {ex.Message}" );
 				sections = Array.Empty<BspSection>();
 				lightMaps = Array.Empty<BspLightMap>();
 				lightMapTextures = Array.Empty<BspLightMapTexture>();
@@ -1011,7 +1017,7 @@ public static class UnrealLevel
 		};
 	}
 
-	static UnrealStaticMeshPlacement ReadStaticMeshActor( UnrealPackage pkg, UnrealExport exp, UnrealMapActor actor, UnrealActorClass type )
+	static UnrealStaticMeshPlacement ReadStaticMeshActor( UnrealPackage pkg, UnrealExport exp, UnrealReader reader, UnrealMapActor actor, UnrealActorClass type )
 	{
 		var props = actor.Properties;
 		var kind = type.Spec.Kind;
@@ -1042,7 +1048,7 @@ public static class UnrealLevel
 		if ( skinsProp != null )
 		{
 			var owner = skinsProp.SourcePackage ?? pkg;
-			var rawRefs = UnrealProperties.ReadObjectRefArray( skinsProp, owner.CreateExportReader( skinsProp.SourceExport ?? exp ) );
+			var rawRefs = UnrealProperties.ReadObjectRefArray( skinsProp, GetPropertyReader( pkg, reader, skinsProp ) );
 			skins = new UnrealObjectRef[rawRefs.Length];
 			for ( int i = 0; i < rawRefs.Length; i++ )
 				skins[i] = owner.ResolveRef( rawRefs[i] );
@@ -1066,6 +1072,7 @@ public static class UnrealLevel
 		{
 			Name = exp.ObjectName,
 			ClassName = exp.ClassName,
+			Tag = actor.Tag,
 			GameplayActor = interactive ? actor : null,
 			InitialAnimation = props.GetString( "AnimSequence", type.StartupLoop ),
 			BlockZeroExtentTraces = props.GetBool( "bBlockZeroExtentTraces", true ),
@@ -1102,20 +1109,29 @@ public static class UnrealLevel
 				colors[i] = r.ReadColor();
 			return colors;
 		}
-		catch
+		catch ( Exception ex )
 		{
+			Log.Trace( $"Failed reading static mesh instance colors for {pkg.PackageName}.{exp.FullName}: {ex.Message}" );
 			return Array.Empty<UColor>();
 		}
 	}
 
-	static UnrealMapActor ReadMapActor( UnrealPackage pkg, UnrealExport exp )
+	static (UnrealMapActor Actor, UnrealReader Reader) ReadMapActor( UnrealPackage pkg, UnrealExport exp )
 	{
 		var r = pkg.CreateExportReader( exp );
 		var props = pkg.ReadObjectHeader( r, exp );
-		return new UnrealMapActor( exp.ObjectName, exp.ClassName, props );
+		return (new UnrealMapActor( exp.ObjectName, exp.ClassName, props ), r);
 	}
 
-	static UnrealBrushVolume ReadBrushVolume( UnrealPackage pkg, UnrealExport exp, UnrealMapActor actor, UnrealVolumeRole role )
+	static UnrealReader GetPropertyReader( UnrealPackage pkg, UnrealReader actorReader, UnrealProperty property )
+	{
+		if ( property?.SourceExport is not { } export ) return actorReader;
+		var owner = property.SourcePackage ?? pkg;
+		// In-memory readers share the whole package buffer. A header-only reader has just one export's bytes.
+		return owner == pkg && pkg.HasInMemoryBuffer ? actorReader : owner.CreateExportReader( export );
+	}
+
+	static UnrealBrushVolume ReadBrushVolume( UnrealPackage pkg, UnrealReader reader, UnrealMapActor actor, UnrealVolumeRole role )
 	{
 		var props = actor.Properties;
 		if ( role.Blocks && !role.Toggleable && (!props.GetBool( "bCollideActors", true ) || !props.GetBool( "bBlockActors", true )) )
@@ -1130,7 +1146,7 @@ public static class UnrealLevel
 		if ( blocked != null )
 		{
 			var owner = blocked.SourcePackage ?? pkg;
-			foreach ( int index in UnrealProperties.ReadObjectRefArray( blocked, owner.CreateExportReader( blocked.SourceExport ?? exp ) ) )
+			foreach ( int index in UnrealProperties.ReadObjectRefArray( blocked, GetPropertyReader( pkg, reader, blocked ) ) )
 			{
 				var cls = owner.ResolveRef( index );
 				if ( !cls.IsNull ) classes.Add( $"{cls.PackageName}.{cls.ObjectPath}" );
@@ -1146,14 +1162,14 @@ public static class UnrealLevel
 		if ( props.Find( "RoomDoorsList" ) is { } doorList )
 		{
 			var owner = doorList.SourcePackage ?? pkg;
-			var r = owner.CreateExportReader( doorList.SourceExport ?? exp );
+			var r = GetPropertyReader( pkg, reader, doorList );
 			foreach ( var entry in UnrealProperties.ReadStructArray( doorList, r, owner ) )
 			{
 				var door = owner.ResolveRef( entry.GetInt( "DoorActor" ) );
 				if ( !door.IsNull ) (entry.GetBool( "bOnlyWhenWelded" ) ? welded : closed).Add( door.ObjectName );
 			}
 		}
-		var brushRef = pkg.ResolveRef( brushProp.IntValue );
+		var brushRef = (brushProp.SourcePackage ?? pkg).ResolveRef( brushProp.IntValue );
 		if ( brushRef.IsNull ) return null;
 
 		static UVec3 ExtractScale( List<UnrealProperty> list, string name )
@@ -1206,10 +1222,8 @@ public static class UnrealLevel
 		};
 	}
 
-	static UnrealPlayerStart ReadPlayerStart( UnrealPackage pkg, UnrealExport exp )
+	static UnrealPlayerStart ReadPlayerStart( UnrealExport exp, List<UnrealProperty> props )
 	{
-		var r = pkg.CreateExportReader( exp );
-		var props = pkg.ReadObjectHeader( r, exp );
 		var (regionZoneRef, _) = ReadActorRegion( props );
 
 		return new UnrealPlayerStart
@@ -1224,11 +1238,8 @@ public static class UnrealLevel
 		};
 	}
 
-	static UnrealTerrainActor ReadTerrainActor( UnrealPackage pkg, UnrealExport exp )
+	static UnrealTerrainActor ReadTerrainActor( UnrealPackage pkg, UnrealExport exp, UnrealReader r, List<UnrealProperty> props )
 	{
-		var r = pkg.CreateExportReader( exp );
-		var props = pkg.ReadObjectHeader( r, exp );
-
 		var mapProp = props.Find( "TerrainMap" );
 		if ( mapProp == null || mapProp.IntValue == 0 ) return null;
 
@@ -1239,24 +1250,30 @@ public static class UnrealLevel
 			var texProp = lp.StructProperties.Find( "Texture" );
 			if ( texProp == null || texProp.IntValue == 0 ) continue;
 
+			var owner = lp.SourcePackage ?? pkg;
 			var alphaProp = lp.StructProperties.Find( "AlphaMap" );
+			var matrix = lp.StructProperties.Find( "TerrainMatrix" );
+			var textureMatrix = lp.StructProperties.Find( "TextureMatrix" );
+			var matrixReader = matrix != null || textureMatrix != null ? GetPropertyReader( pkg, r, lp ) : r;
 			layers.Add( new UnrealTerrainLayer
 			{
-				TextureRef = pkg.ResolveRef( texProp.IntValue ),
-				AlphaMapRef = alphaProp != null && alphaProp.IntValue != 0 ? pkg.ResolveRef( alphaProp.IntValue ) : default,
+				TextureRef = owner.ResolveRef( texProp.IntValue ),
+				AlphaMapRef = owner.ResolveRef( alphaProp?.IntValue ?? 0 ),
 				UScale = lp.StructProperties.GetFloat( "UScale", 1f ),
 				VScale = lp.StructProperties.GetFloat( "VScale", 1f ),
 				UPan = lp.StructProperties.GetFloat( "UPan", 0f ),
 				VPan = lp.StructProperties.GetFloat( "VPan", 0f ),
 				TextureRotation = lp.StructProperties.GetFloat( "TextureRotation" ),
 				LayerRotation = lp.StructProperties.GetRotator( "LayerRotation" ),
-				TerrainMatrix = ReadTerrainMatrix( pkg, r, lp.StructProperties.Find( "TerrainMatrix" ) )
-					?? ReadTerrainMatrix( pkg, r, lp.StructProperties.Find( "TextureMatrix" ) )
+				TerrainMatrix = ReadTerrainMatrix( owner, matrixReader, matrix )
+					?? ReadTerrainMatrix( owner, matrixReader, textureMatrix )
 			} );
 		}
 
-		var quadVis = UnrealProperties.ReadInt32Array( props.Find( "QuadVisibilityBitmap" ), r );
-		var edgeTurn = UnrealProperties.ReadInt32Array( props.Find( "EdgeTurnBitmap" ), r );
+		var quadVisProp = props.Find( "QuadVisibilityBitmap" );
+		var edgeTurnProp = props.Find( "EdgeTurnBitmap" );
+		var quadVis = UnrealProperties.ReadInt32Array( quadVisProp, GetPropertyReader( pkg, r, quadVisProp ) );
+		var edgeTurn = UnrealProperties.ReadInt32Array( edgeTurnProp, GetPropertyReader( pkg, r, edgeTurnProp ) );
 
 		// Read ATerrainInfo native tail: Sectors, Vertices, SectorsX/Y, FaceNormals, ToWorld/ToHeightmap, HeightmapX/Y, VertexColors
 		UVec3[] serializedVerts = Array.Empty<UVec3>();
@@ -1305,8 +1322,9 @@ public static class UnrealLevel
 				}
 			}
 		}
-		catch
+		catch ( Exception ex )
 		{
+			Log.Trace( $"Failed reading terrain data for {pkg.PackageName}.{exp.FullName}: {ex.Message}" );
 			if ( serializedVerts.Length == 0 )
 				serializedVerts = Array.Empty<UVec3>();
 			vertexColors = Array.Empty<UColor>();
@@ -1318,7 +1336,7 @@ public static class UnrealLevel
 			Location = props.GetVec3( "Location" ),
 			TerrainScale = props.Find( "TerrainScale" )?.Vec3Value ?? new UVec3( 64f, 64f, 64f ),
 			Inverted = props.GetBool( "Inverted" ),
-			HeightmapRef = pkg.ResolveRef( mapProp.IntValue ),
+			HeightmapRef = (mapProp.SourcePackage ?? pkg).ResolveRef( mapProp.IntValue ),
 			Layers = layers,
 			QuadVisibilityBitmap = quadVis,
 			EdgeTurnBitmap = edgeTurn,
@@ -1400,7 +1418,7 @@ public static class UnrealLevel
 		};
 	}
 
-	static UnrealAmbientSoundActor ReadAmbientSoundActor( UnrealPackage pkg, UnrealExport exp, List<UnrealProperty> props )
+	static UnrealAmbientSoundActor ReadAmbientSoundActor( UnrealPackage pkg, UnrealExport exp, UnrealReader reader, List<UnrealProperty> props )
 	{
 		var ambient = props.Find( "AmbientSound" );
 		var sndRef = ambient == null ? default : (ambient.SourcePackage ?? pkg).ResolveRef( ambient.IntValue );
@@ -1410,8 +1428,8 @@ public static class UnrealLevel
 		if ( soundEmitters != null )
 		{
 			var owner = soundEmitters.SourcePackage ?? pkg;
-			var reader = owner.CreateExportReader( soundEmitters.SourceExport ?? exp );
-			foreach ( var fields in UnrealProperties.ReadStructArray( soundEmitters, reader, owner ) )
+			var source = GetPropertyReader( pkg, reader, soundEmitters );
+			foreach ( var fields in UnrealProperties.ReadStructArray( soundEmitters, source, owner ) )
 			{
 				var sample = owner.ResolveRef( fields.GetInt( "EmitSound" ) );
 				if ( !sample.IsNull )
@@ -1438,10 +1456,8 @@ public static class UnrealLevel
 		};
 	}
 
-	static UnrealSkyZone ReadSkyZone( UnrealPackage pkg, UnrealExport exp )
+	static UnrealSkyZone ReadSkyZone( UnrealExport exp, List<UnrealProperty> props )
 	{
-		var r = pkg.CreateExportReader( exp );
-		var props = pkg.ReadObjectHeader( r, exp );
 		var (_, zoneNum) = ReadActorRegion( props );
 
 		return new UnrealSkyZone
@@ -1455,7 +1471,7 @@ public static class UnrealLevel
 		};
 	}
 
-	static UnrealEmitterActor ReadEmitterActor( UnrealPackage pkg, UnrealExport exp, List<UnrealProperty> props )
+	static UnrealEmitterActor ReadEmitterActor( UnrealPackage pkg, UnrealExport exp, UnrealReader reader, List<UnrealProperty> props )
 	{
 		var (regionZoneRef, regionZoneNum) = ReadActorRegion( props );
 
@@ -1464,7 +1480,7 @@ public static class UnrealLevel
 		if ( emittersProp != null )
 		{
 			var owner = emittersProp.SourcePackage ?? pkg;
-			var r = owner.CreateExportReader( emittersProp.SourceExport ?? exp );
+			var r = GetPropertyReader( pkg, reader, emittersProp );
 			var rawRefs = UnrealProperties.ReadObjectRefArray( emittersProp, r );
 			foreach ( var rawRef in rawRefs )
 			{
@@ -1481,7 +1497,7 @@ public static class UnrealLevel
 
 					var texProp = sp.Find( "Texture" );
 					var meshProp = sp.Find( "StaticMesh" );
-					var defaultSize = subExp.ClassName == "MeshEmitter" ? new UVec3( 1f, 1f, 1f ) : new UVec3( 100f, 100f, 100f );
+					var defaultSize = subExp.ClassName.Equals( "MeshEmitter", StringComparison.OrdinalIgnoreCase ) ? new UVec3( 1f, 1f, 1f ) : new UVec3( 100f, 100f, 100f );
 					var (lifeMin, lifeMax) = ReadRange( sp.Find( "LifetimeRange" ), sr, owner, 4f, 4f );
 					var (sizeMin, sizeMax) = ReadRangeVector( sp.Find( "StartSizeRange" ), sr, owner, defaultSize, defaultSize );
 					var (velMin, velMax) = ReadRangeVector( sp.Find( "StartVelocityRange" ), sr, owner, default, default );
@@ -1492,6 +1508,7 @@ public static class UnrealLevel
 					var (delayMin, delayMax) = ReadRange( sp.Find( "InitialDelayRange" ), sr, owner, 0f, 0f );
 					var (beamMin, beamMax) = ReadRange( sp.Find( "BeamDistanceRange" ), sr, owner, 0f, 0f );
 					var noise = sp.Find( "HighFrequencyNoiseRange" ) ?? sp.Find( "LowFrequencyNoiseRange" );
+					bool highFrequencyNoise = noise?.Name.Equals( "HighFrequencyNoiseRange", StringComparison.OrdinalIgnoreCase ) == true;
 					var (noiseMin, noiseMax) = ReadRangeVector( noise, sr, owner, default, default );
 					var endPoints = new List<UnrealBeamEndPoint>();
 					foreach ( var fields in UnrealProperties.ReadStructArray( sp.Find( "BeamEndPoints" ), sr, owner ) )
@@ -1521,6 +1538,10 @@ public static class UnrealLevel
 						StartSpinMax = spinMax.X,
 						SpinsPerSecondMin = spsMin.X,
 						SpinsPerSecondMax = spsMax.X,
+						StartSpin3DMin = spinMin,
+						StartSpin3DMax = spinMax,
+						SpinsPerSecond3DMin = spsMin,
+						SpinsPerSecond3DMax = spsMax,
 						Disabled = sp.GetBool( "Disabled" ),
 						Acceleration = sp.GetVec3( "Acceleration" ),
 						LifetimeMin = lifeMin,
@@ -1558,13 +1579,14 @@ public static class UnrealLevel
 						BeamTextureVScale = sp.GetFloat( "BeamTextureVScale", 1f ),
 						BeamSheets = sp.GetInt( "RotatingSheets" ),
 						BeamEndPoints = endPoints,
-						BeamNoisePoints = noise == null ? 0 : sp.GetInt( noise.Name == "HighFrequencyNoiseRange" ? "HighFrequencyPoints" : "LowFrequencyPoints", noise.Name == "HighFrequencyNoiseRange" ? 10 : 3 ),
+						BeamNoisePoints = noise == null ? 0 : sp.GetInt( highFrequencyNoise ? "HighFrequencyPoints" : "LowFrequencyPoints", highFrequencyNoise ? 10 : 3 ),
 						BeamNoiseMin = noiseMin,
 						BeamNoiseMax = noiseMax
 					} );
 				}
-				catch
+				catch ( Exception ex )
 				{
+					Log.Trace( $"Failed reading emitter {owner.PackageName}.{subExp.FullName} for {pkg.PackageName}.{exp.FullName}: {ex.Message}" );
 					subEmitters.Add( new UnrealSubEmitter { ClassName = subExp.ClassName, Disabled = true } );
 				}
 			}

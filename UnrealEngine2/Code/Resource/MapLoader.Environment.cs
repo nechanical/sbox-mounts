@@ -27,9 +27,9 @@ public sealed partial class MapLoader
 
 	static float Luminance( Color c ) => 0.2126f * c.r + 0.7152f * c.g + 0.0722f * c.b;
 
-	static float SrgbToLinear( float v )
+	static float SrgbToLinearHdr( float v )
 	{
-		v = Math.Clamp( v, 0f, 1f );
+		v = Math.Clamp( v, 0f, 3f );
 		return v <= 0.04045f ? v / 12.92f : MathF.Pow( (v + 0.055f) / 1.055f, 2.4f );
 	}
 
@@ -120,7 +120,7 @@ public sealed partial class MapLoader
 				// Community maps saved without pre-compressed DXT lightmaps (e.g. KF-Clandestine, KF-Forgotten, KF-Hell)
 				// carry per-light raytraced visibility bitmasks in FLightMap.Bitmaps; rasterize them into the atlas.
 				lightsByRef ??= level.Lights.GroupBy( l => l.ExportObjectRef ).ToDictionary( g => g.Key, g => g.First() );
-				zonesByNumber ??= BuildZoneAmbientLookup( level );
+				zonesByNumber ??= BuildZoneLookup( bsp, level.ZoneFogs );
 				rgba = SynthesizeLightMapAtlas( bsp, t, w, h, lightsByRef, zonesByNumber, level.Fog, lmIndexToZone );
 			}
 
@@ -187,8 +187,8 @@ public sealed partial class MapLoader
 	static byte[] DecodeDxtLightMap( byte[] data, int w, int h, bool isDxt3 )
 	{
 		int blockSize = isDxt3 ? 16 : 8;
-		int bw = Math.Max( 1, w / 4 );
-		int bh = Math.Max( 1, h / 4 );
+		int bw = (w + 3) >> 2;
+		int bh = (h + 3) >> 2;
 		if ( data.Length < bw * bh * blockSize )
 			return null;
 
@@ -245,21 +245,21 @@ public sealed partial class MapLoader
 		);
 	}
 
-	static Dictionary<byte, UnrealZoneFog> BuildZoneAmbientLookup( UnrealLevelData level )
+	static Dictionary<byte, UnrealZoneFog> BuildZoneLookup( UnrealBspModel bsp, List<UnrealZoneFog> zones )
 	{
 		var byRef = new Dictionary<int, UnrealZoneFog>();
 		var byNum = new Dictionary<byte, UnrealZoneFog>();
-		foreach ( var z in level.ZoneFogs )
+		foreach ( var z in zones )
 		{
 			byRef[z.ExportObjectRef] = z;
 			if ( z.IsLevelInfo ) byNum[0] = z;
-			else if ( z.RegionZoneNumber > 0 ) byNum[z.RegionZoneNumber] = z;
+			else if ( z.RegionZoneNumber is > 0 and < 64 ) byNum[z.RegionZoneNumber] = z;
 		}
-		if ( level.WorldBsp?.ZoneActors != null )
+		if ( bsp?.ZoneActors != null )
 		{
-			for ( int i = 0; i < level.WorldBsp.ZoneActors.Length && i < 64; i++ )
+			for ( int i = 0; i < bsp.ZoneActors.Length && i < 64; i++ )
 			{
-				if ( byRef.TryGetValue( level.WorldBsp.ZoneActors[i], out var z ) )
+				if ( byRef.TryGetValue( bsp.ZoneActors[i], out var z ) )
 					byNum[(byte)i] = z;
 			}
 		}
@@ -434,6 +434,51 @@ public sealed partial class MapLoader
 		amb.Color = builtProbes
 			? new Color( 0.02f, 0.02f, 0.025f, 1f )
 			: ZoneAmbient( level.Fog, MinWorldAmbientLuminance );
+
+		GameObject parent = null;
+		GameObject bakedSpotlights = null;
+		foreach ( var light in level.Lights )
+		{
+			if ( light.LightType == 0 || !(light.Brightness > 0f && light.Radius > 0f) || light.IsSunlight
+				|| IsInSkyZone( level.SkyZone, light.RegionZoneRef, light.RegionZoneNumber ) ) continue;
+			bool dynamic = light.IsDynamicLight || light.LightType > 1
+				|| string.Equals( light.ClassName, "TriggerLight", StringComparison.OrdinalIgnoreCase );
+			bool enableRuntime = !builtProbes || dynamic;
+			// Keep authored spotlights addressable by name so their cone and direction can be inspected or previewed.
+			if ( !enableRuntime && !light.IsSpotlight ) continue;
+
+			parent ??= new GameObject( true, "MapLights" ) { IsStatic = true };
+			if ( !enableRuntime )
+				bakedSpotlights ??= new GameObject( false, "BakedSpotlights" ) { Parent = parent, IsStatic = true };
+			var go = new GameObject( true, light.Name )
+			{
+				Parent = enableRuntime ? parent : bakedSpotlights,
+				WorldPosition = UnrealMath.ToPosition( light.Location ),
+				WorldRotation = UnrealMath.ToRotation( light.Rotation )
+			};
+			float radius = MathF.Max( 1f, light.Radius * 25f * UnrealMath.UnitScale );
+			Light runtime;
+			if ( light.IsSpotlight )
+			{
+				var spot = go.AddComponent<SpotLight>( false );
+				spot.Radius = radius;
+				spot.ConeOuter = MathF.Acos( Math.Clamp( 1f - light.LightCone / 256f, -1f, 1f ) ) * (180f / MathF.PI);
+				spot.ConeInner = spot.ConeOuter * 0.5f;
+				runtime = spot;
+			}
+			else
+			{
+				var point = go.AddComponent<PointLight>( false );
+				point.Radius = radius;
+				runtime = point;
+			}
+			var rgb = UnrealMath.FromUnrealHsv( light.Hue, light.Saturation );
+			float brightness = Math.Clamp( light.Brightness / 128f, 0f, 4f );
+			runtime.LightColor = new Color( SrgbToLinearHdr( rgb.r ) * brightness,
+				SrgbToLinearHdr( rgb.g ) * brightness, SrgbToLinearHdr( rgb.b ) * brightness, 1f );
+			runtime.Shadows = false;
+			runtime.Enabled = true;
+		}
 	}
 
 	bool BuildLightProbeVolume( UnrealLevelData level, List<BakedLightSample> samples )
@@ -522,6 +567,11 @@ public sealed partial class MapLoader
 
 								float baseW = 1f / (distSq + 64f * 64f);
 								Vector3 dir = distSq > 1e-4f ? delta / MathF.Sqrt( distSq ) : Vector3.Up;
+								if ( distSq > 16f )
+								{
+									float facing = Vector3.Dot( sample.Normal, -dir );
+									baseW *= Math.Clamp( facing * 0.65f + 0.35f, 0.05f, 1f );
+								}
 								found++;
 
 								for ( int face = 0; face < 6; face++ )
@@ -547,9 +597,9 @@ public sealed partial class MapLoader
 						float verticalShade = face == 2 ? 1.15f : (face == 5 ? 0.55f : 0.92f);
 
 						// Match UE2 MODULATE2X brightness and convert gamma -> linear for s&box shading
-						float r = MathF.Max( MinDynamicProbeLinear, SrgbToLinear( gamma.x * 2f * verticalShade ) );
-						float g = MathF.Max( MinDynamicProbeLinear, SrgbToLinear( gamma.y * 2f * verticalShade ) );
-						float b = MathF.Max( MinDynamicProbeLinear, SrgbToLinear( gamma.z * 2f * verticalShade ) );
+						float r = MathF.Max( MinDynamicProbeLinear, SrgbToLinearHdr( gamma.x * 2f * verticalShade ) );
+						float g = MathF.Max( MinDynamicProbeLinear, SrgbToLinearHdr( gamma.y * 2f * verticalShade ) );
+						float b = MathF.Max( MinDynamicProbeLinear, SrgbToLinearHdr( gamma.z * 2f * verticalShade ) );
 
 						int offset = (face * probes + probeIndex) * 8;
 						BitConverter.TryWriteBytes( data.AsSpan( offset + 0, 2 ), (Half)r );
@@ -588,7 +638,7 @@ public sealed partial class MapLoader
 		return true;
 	}
 
-	void BuildSkyLights( List<UnrealLightActor> lights, UnrealSkyZone sky, GameObject parent )
+	void BuildSkyLights( UnrealSkyZone sky, GameObject parent )
 	{
 		// Baked skybox BSP and StaticMeshes carry their own lightmaps/vertex colors (with AmbientOcclusion = 0);
 		// provide ambient fill for any unbaked skybox objects without adding a global DirectionalLight.
@@ -598,56 +648,72 @@ public sealed partial class MapLoader
 		amb.Color = skyAmbient;
 	}
 
-	static Fog CreateFogComponent( GameObject owner, UnrealZoneFog fog, bool enabled, float skyAffect )
+	static UeFogZone FogSettings( UnrealZoneFog zone, byte index ) => new()
+	{
+		Name = zone.Name,
+		Index = index,
+		Enabled = zone.HasDistanceFog && zone.FogEnd > zone.FogStart,
+		Color = new Color32( zone.FogColor.R, zone.FogColor.G, zone.FogColor.B ).ToColor( true ),
+		Range = new Vector2( zone.FogStart, zone.FogEnd ) * UnrealMath.UnitScale
+	};
+
+	static Fog CreateFogComponent( GameObject owner, UeFogZone settings, bool enabled )
 	{
 		var f = owner.AddComponent<Fog>( false );
-		f.FogEnabled = true;
+		f.FogEnabled = settings.Enabled;
 		f.DistanceEnabled = true;
 		f.Mode = FogMode.Distance;
 		f.DistanceMetric = FogDistanceMetric.ViewDepth;
 
-		float start = fog.FogStart * UnrealMath.UnitScale;
-		float end = fog.FogEnd * UnrealMath.UnitScale;
-		if ( end <= start ) end = start + 1f;
-		f.DistanceRange = new Vector2( start, end );
+		f.DistanceRange = settings.Range.y > settings.Range.x
+			? settings.Range : new Vector2( settings.Range.x, settings.Range.x + 1f );
 		f.FalloffExponent = 1f;
 		f.MaximumOpacity = 1f;
 		f.ColorSource = FogColorSource.Constant;
-		f.Color = new Color32( fog.FogColor.R, fog.FogColor.G, fog.FogColor.B ).ToColor( true );
+		f.Color = settings.Color;
 		f.SunLightingEnabled = false;
-		f.SkyAffect = skyAffect;
+		f.SkyAffect = 0f;
 		f.Enabled = enabled;
 		return f;
 	}
 
 	void BuildFog( UnrealBspModel bsp, List<UnrealZoneFog> zones )
 	{
-		var settings = zones.Select( z => new UeFogZone
+		var settings = BuildZoneLookup( bsp, zones ).ToDictionary( entry => entry.Key, entry => FogSettings( entry.Value, entry.Key ) );
+		if ( !settings.Values.Any( s => s.Enabled ) ) return;
+
+		// Only leaf zones can be returned by the controller. Missing entries inherit zone zero.
+		var fallback = settings.GetValueOrDefault( (byte)0 ) ?? new UeFogZone();
+		var leaves = new HashSet<byte>();
+		if ( bsp != null )
 		{
-			Name = z.Name,
-			Index = z.IsLevelInfo ? 0 : z.RegionZoneNumber,
-			Enabled = z.HasDistanceFog && z.FogEnd > z.FogStart,
-			Color = new Color32( z.FogColor.R, z.FogColor.G, z.FogColor.B ).ToColor( true ),
-			Range = new Vector2( z.FogStart, z.FogEnd ) * UnrealMath.UnitScale
-		} ).ToList();
-		var levelFog = zones.FirstOrDefault( z => z.IsLevelInfo );
-		if ( !settings.Any( s => s.Enabled ) )
-			return;
+			foreach ( var node in bsp.Nodes )
+			{
+				if ( node.Back < 0 ) leaves.Add( node.Zone0 );
+				if ( node.Front < 0 ) leaves.Add( node.Zone1 );
+			}
+		}
+		if ( leaves.Count == 0 ) leaves.Add( 0 );
+		var leafSettings = leaves.Select( zone => settings.GetValueOrDefault( zone ) ?? fallback ).ToArray();
+		var first = leafSettings[0];
+		bool uniform = leafSettings.All( s => s.Enabled == first.Enabled && s.Color == first.Color && s.Range == first.Range );
+		if ( uniform && !first.Enabled ) return;
 
 		var go = new GameObject( true, "DistanceFog" ) { IsStatic = true };
-		var fog = CreateFogComponent( go, levelFog ?? zones.First( z => z.HasDistanceFog ), enabled: true, skyAffect: 0f );
-		fog.FogEnabled = levelFog?.HasDistanceFog == true && levelFog.FogEnd > levelFog.FogStart;
+		var fog = CreateFogComponent( go, uniform ? first : fallback, enabled: true );
+		if ( uniform ) return;
+
 		var controller = go.AddComponent<UeZoneFogController>( false );
 		controller.Fog = fog;
-		controller.Zones = settings;
-		controller.Nodes = bsp?.Nodes.Select( n => new UeFogBspNode
+		controller.Zones = settings.Values.ToList();
+		controller.Nodes = bsp.Nodes.Select( n => new UeFogBspNode
 		{
 			Plane = new Vector4( n.Plane.X, -n.Plane.Y, n.Plane.Z, n.Plane.W * UnrealMath.UnitScale ),
 			Back = n.Back,
 			Front = n.Front,
 			BackZone = n.Zone0,
 			FrontZone = n.Zone1
-		} ).ToList() ?? new();
+		} ).ToList();
 		controller.Enabled = true;
 	}
 
@@ -689,7 +755,7 @@ public sealed partial class MapLoader
 		var comp = go.AddComponent<Skybox3D>( false );
 		comp.SkyboxScene = skyScene;
 		comp.FogOverride = sky.Fog != null && sky.Fog.HasDistanceFog && sky.Fog.FogEnd > sky.Fog.FogStart
-			? CreateFogComponent( go, sky.Fog, enabled: false, skyAffect: 0f )
+			? CreateFogComponent( go, FogSettings( sky.Fog, 0 ), enabled: false )
 			: CreateClearSkyFog( go );
 		comp.Enabled = true;
 	}

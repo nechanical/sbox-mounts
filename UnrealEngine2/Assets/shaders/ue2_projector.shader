@@ -87,7 +87,11 @@ PS
 		float2 halfSize = g_vProjectorVolume.xy * (1.0 + depth * g_vProjectorVolume.z);
 		float2 uv = 0.5 - i.vProjectorPosition.yz / (2.0 * halfSize);
 		float4 decal = g_tDecal.Sample( g_sClamp, uv );
-		float coverage = i.vProjectorPosition.w * decal.a;
+		#if S_PROJECTOR_BLEND == 0
+			float coverage = i.vProjectorPosition.w * decal.a;
+		#else
+			float coverage = i.vProjectorPosition.w;
+		#endif
 		if ( g_bProjectorGradient ) coverage *= saturate( 1.0 - depth * g_vProjectorVolume.w );
 		float fog = g_bFogEnabled ? Fog::Transmittance( i.vPositionWs, i.vPositionPs.xy ) : 1.0;
 

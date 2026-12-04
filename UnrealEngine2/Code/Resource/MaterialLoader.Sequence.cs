@@ -62,6 +62,7 @@ public sealed partial class MaterialLoader
 			var colors = new Vector4( Input( s.Diffuse ), Input( s.Opacity ), Input( s.SelfIllumination ), Input( s.SelfIlluminationMask ) );
 			var specular = new Vector4( Input( s.Specular ), Input( s.SpecularityMask ), s.ModulateSpecular2X ? 2 : 1, s.HasDiffuse ? 1 : 0 );
 			node = rows.Count;
+			// Store authored sRGB tint RGB for the shader, as with g_vTintColor.
 			rows.Add( new Vector4( s.Tint.r, s.Tint.g, s.Tint.b, s.Tint.a ) );
 			rows.Add( colors );
 			rows.Add( specular );

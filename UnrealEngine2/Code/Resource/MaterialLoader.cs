@@ -180,12 +180,13 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 		UnrealEngine2Mount host,
 		UnrealPackage contextPkg,
 		UnrealObjectRef rootRef,
-		bool forceTranslucent = false )
+		bool forceTranslucent = false,
+		bool forceModulated = false )
 	{
-		var blendMode = forceTranslucent ? UnrealBlendMode.AlphaBlend : UnrealBlendMode.Opaque;
-		bool hasExplicitBlend = forceTranslucent;
+		var blendMode = UnrealBlendMode.Opaque;
+		bool hasExplicitBlend = false;
 		bool zWrite = false;
-		bool hasExplicitZWrite = forceTranslucent;
+		bool hasExplicitZWrite = false;
 		var visited = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
 
 		void Walk( UnrealPackage pkgCtx, UnrealObjectRef nodeRef, int depth )
@@ -239,7 +240,7 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 		}
 
 		Walk( contextPkg, rootRef, 0 );
-		return blendMode == UnrealBlendMode.AlphaBlend && zWrite;
+		return zWrite && ApplyBspBlendFlags( blendMode, hasExplicitBlend, forceTranslucent, forceModulated ) == UnrealBlendMode.AlphaBlend;
 	}
 
 	public static Material BuildMaterial(
@@ -288,16 +289,26 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 		var state = new ResolvedMaterialState
 		{
 			TwoSided = overrides.TwoSided,
-			AlphaTest = overrides.Masked,
-			BlendMode = overrides.Translucent ? UnrealBlendMode.AlphaBlend : UnrealBlendMode.Opaque,
-			HasExplicitBlendMode = overrides.Translucent,
-			ZWrite = false,
-			HasExplicitZWrite = overrides.Translucent
+			AlphaTest = overrides.Masked
 		};
 
 		var visited = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
 		ResolveNode( host, contextPkg, rootRef, 0, visited, state, null );
+		var blendMode = ApplyBspBlendFlags( state.BlendMode, state.HasExplicitBlendMode, overrides.Translucent, overrides.Modulated );
+		if ( blendMode != state.BlendMode )
+		{
+			state.BlendMode = blendMode;
+			state.ZWrite = false;
+		}
 		return state;
+	}
+
+	static UnrealBlendMode ApplyBspBlendFlags( UnrealBlendMode blendMode, bool hasExplicitBlend, bool translucent, bool modulated )
+	{
+		if ( hasExplicitBlend && blendMode != UnrealBlendMode.Opaque ) return blendMode;
+		if ( modulated ) return UnrealBlendMode.Modulate;
+		if ( translucent ) return UnrealBlendMode.Additive;
+		return blendMode;
 	}
 
 	static Material CreateMaterial(
@@ -311,6 +322,7 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 		if ( mat == null )
 			return null;
 
+		// Keep authored sRGB tint values available to callers and decode RGB in the shader.
 		mat.Set( "g_vTintColor", new Vector4( state.Tint.r, state.Tint.g, state.Tint.b, state.Tint.a ) );
 
 		mat.Set( "g_flUnlit", overrides.Unlit ? 1f : 0f );
@@ -567,7 +579,9 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 			}
 
 			var info = UnrealTexture.ReadMaterial( pkg, exp );
-			if ( exp.ClassName.Equals( "ConstantColor", StringComparison.OrdinalIgnoreCase ) && info.ConstantColor is { } color )
+			if ( (exp.ClassName.Equals( "ConstantColor", StringComparison.OrdinalIgnoreCase )
+				|| exp.ClassName.Equals( "FadeColor", StringComparison.OrdinalIgnoreCase ))
+				&& info.ConstantColor is { } color )
 				return new TextureInput( host.GetConstantTexture( color ), 0, null );
 
 			uv = AppendUvTransform( host, pkg, info, uv );

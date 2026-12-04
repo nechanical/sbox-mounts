@@ -169,12 +169,11 @@ public sealed class StaticMeshLoader( string packageRelPath, string packageName,
 				localIndices.Add( AddVert( i1 ) );
 				localIndices.Add( AddVert( i2 ) );
 
-				traceIndices.Add( a );
-				traceIndices.Add( b );
-				traceIndices.Add( c );
-
 				if ( enableCollision )
 				{
+					traceIndices.Add( a );
+					traceIndices.Add( b );
+					traceIndices.Add( c );
 					collisionIndices.Add( a );
 					collisionIndices.Add( b );
 					collisionIndices.Add( c );

@@ -116,16 +116,17 @@ public sealed partial class UeProjector
 
 		int blend = FrameBufferBlendingOp switch
 		{
+			0 when MaterialBlendingOp == 2 => 0, // PB_None with an AlphaBlend material op
 			0 or 1 => 1, // PB_None / PB_Modulate (UE2 PB_None decals/caustics use opaque 2x-modulate textures)
 			3 when MaterialBlendingOp == 1 => 3, // Add the projection multiplied by the receiver
 			3 => 2, // Add
 			_ => 0 // PB_AlphaBlend (2)
 		};
 		_decalMaterial = _decalMaterials[blend];
-		if ( _decalMaterial == null )
+		if ( _decalMaterial == null || _decalMaterial.IsError )
 		{
 			_decalMaterial = Material.Create( $"ue2_projector_{blend}", "shaders/ue2_projector.shader" );
-			if ( _decalMaterial == null ) return;
+			if ( _decalMaterial == null || _decalMaterial.IsError ) return;
 			_decalMaterial.SetFeature( "F_PROJECTOR_BLEND", blend );
 			_decalMaterials[blend] = _decalMaterial;
 		}

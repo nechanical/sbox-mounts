@@ -211,8 +211,9 @@ public sealed class UnrealReader
 		}
 		else
 		{
-			int charCount = -len;
-			var span = ReadSpan( checked(charCount * 2) );
+			long byteCount = -2L * len;
+			if ( byteCount > int.MaxValue ) throw new InvalidDataException( $"Invalid Unicode string length: {len}." );
+			var span = ReadSpan( (int)byteCount );
 			var str = Encoding.Unicode.GetString( span );
 			int nullIdx = str.IndexOf( '\0' );
 			return nullIdx >= 0 ? str[..nullIdx] : str;

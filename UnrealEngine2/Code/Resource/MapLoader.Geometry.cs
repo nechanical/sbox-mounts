@@ -35,7 +35,7 @@ public sealed partial class MapLoader
 				|| pf.HasFlag( UnrealPolyFlags.Mirror );
 
 			bool visible = !isBackdropOrPortal && !pf.HasFlag( UnrealPolyFlags.Invisible );
-			bool solid = !onlySkyZone && !isBackdropOrPortal && !pf.HasFlag( UnrealPolyFlags.NotSolid );
+			bool solid = !onlySkyZone && !pf.HasFlag( UnrealPolyFlags.Portal ) && !pf.HasFlag( UnrealPolyFlags.NotSolid );
 
 			if ( !visible && !solid )
 				continue;
@@ -55,6 +55,7 @@ public sealed partial class MapLoader
 				bool masked = pf.HasFlag( UnrealPolyFlags.Masked );
 				bool translucent = pf.HasFlag( UnrealPolyFlags.Translucent );
 				bool unlit = pf.HasFlag( UnrealPolyFlags.Unlit );
+				bool modulated = pf.HasFlag( UnrealPolyFlags.Modulated );
 
 				if ( !unlit && lightMaps != null
 					&& node.SectionIndex >= 0 && node.SectionIndex < bsp.Sections.Length )
@@ -69,13 +70,12 @@ public sealed partial class MapLoader
 					}
 				}
 
-				string matKey = surf.MaterialRef.IsNull
-					? $"__default__|{(unlit ? 1 : 0)}|{lmTexIdx}"
-					: $"{surf.MaterialRef.PackageName}.{surf.MaterialRef.ObjectPath}|{(twoSided ? 1 : 0)}{(masked ? 1 : 0)}{(translucent ? 1 : 0)}{(unlit ? 1 : 0)}|{lmTexIdx}";
+				string materialPath = surf.MaterialRef.IsNull ? "__default__" : $"{surf.MaterialRef.PackageName}.{surf.MaterialRef.ObjectPath}";
+				string matKey = $"{materialPath}|{(twoSided ? 1 : 0)}{(masked ? 1 : 0)}{(translucent ? 1 : 0)}{(unlit ? 1 : 0)}{(modulated ? 1 : 0)}|{lmTexIdx}";
 
 				if ( !batches.TryGetValue( matKey, out batch ) )
 				{
-					var overrides = new MaterialOverrides( twoSided, masked, translucent, unlit );
+					var overrides = new MaterialOverrides( twoSided, masked, translucent, unlit, Modulated: modulated );
 					MaterialPasses passes;
 					if ( lmTexIdx >= 0 )
 					{
@@ -95,7 +95,12 @@ public sealed partial class MapLoader
 					if ( mat == null )
 					{
 						mat = Material.Create( $"{ModelPrefix}/bsp_default/{bspMatIndex++}", "shaders/ue2.shader" );
-						if ( lmTexIdx >= 0 )
+						if ( modulated )
+						{
+							mat.SetFeature( "F_TRANSLUCENT", 1 );
+							mat.SetFeature( "F_MODULATE_BLEND", 1 );
+						}
+						else if ( lmTexIdx >= 0 )
 						{
 							mat.SetFeature( "F_BAKED_LIGHTING", 1 );
 							mat.Set( "g_tLightMap", lightMaps[lmTexIdx].GpuTexture );
@@ -246,7 +251,7 @@ public sealed partial class MapLoader
 			var mip = hm.Mips[0];
 			int w = mip.Width;
 			int h = mip.Height;
-			if ( w < 2 || h < 2 ) continue;
+			if ( w < 2 || h < 2 || w > 1024 || h > 1024 ) continue;
 
 			bool hasSerializedVerts = terrain.SerializedVertices != null && terrain.SerializedVertices.Length == w * h;
 			bool isG16 = hm.Format == UnrealTextureFormat.G16 && mip.Data.Length >= w * h * 2;
@@ -401,25 +406,16 @@ public sealed partial class MapLoader
 			for ( int li = 1; li < layerCount; li++ )
 			{
 				var aRef = terrain.Layers[li].AlphaMapRef;
-				if ( aRef.IsNull ) continue;
-				if ( Host.TryResolveObject( pkg, aRef, ".utx", out var aPkg, out var aExp, expectedClass: "Texture" ) )
-				{
-					var aTex = UnrealTexture.ReadTexture( aPkg, aExp );
-					if ( aTex.Mips.Count > 0 )
-					{
-						var aMip = aTex.Mips[0];
-						var rgba = UnrealTexture.DecodeToRgba8( aTex, aMip );
-						if ( rgba != null && rgba.Length >= aMip.Width * aMip.Height * 4 )
-						{
-							var alphaOnly = new byte[aMip.Width * aMip.Height];
-							for ( int p = 0; p < alphaOnly.Length; p++ )
-								alphaOnly[p] = rgba[p * 4 + 3];
-							layerAlphaMaps[li] = (alphaOnly, aMip.Width, aMip.Height);
-							splatW = Math.Max( splatW, aMip.Width );
-							splatH = Math.Max( splatH, aMip.Height );
-						}
-					}
-				}
+				if ( aRef.IsNull || !Host.TryResolveObject( pkg, aRef, ".utx", out var aPkg, out var aExp, expectedClass: "Texture" ) )
+					continue;
+				var aTex = UnrealTexture.ReadTexture( aPkg, aExp );
+				if ( aTex.Mips.Count == 0 ) continue;
+				var aMip = aTex.Mips[0];
+				var alpha = DecodeTerrainAlphaMap( aTex, aMip );
+				if ( alpha == null ) continue;
+				layerAlphaMaps[li] = (alpha, aMip.Width, aMip.Height);
+				splatW = Math.Max( splatW, aMip.Width );
+				splatH = Math.Max( splatH, aMip.Height );
 			}
 
 			splatW = Math.Clamp( splatW, 2, 1024 );
@@ -530,6 +526,79 @@ public sealed partial class MapLoader
 			col.Model = model;
 			col.Static = true;
 		}
+	}
+
+	static byte[] DecodeTerrainAlphaMap( UnrealTextureData texture, UnrealMipmap mip )
+	{
+		int w = mip.Width, h = mip.Height;
+		var data = mip.Data;
+		if ( w <= 0 || h <= 0 || data == null ) return null;
+		int pixels = w * h;
+
+		if ( texture.Format == UnrealTextureFormat.L8 )
+			return data.Length >= pixels ? data : null;
+
+		if ( texture.Format == UnrealTextureFormat.G16 )
+		{
+			if ( data.Length < pixels * 2 ) return null;
+			var alpha = new byte[pixels];
+			for ( int p = 0; p < pixels; p++ ) alpha[p] = data[p * 2 + 1];
+			return alpha;
+		}
+
+		if ( texture.Format is UnrealTextureFormat.DXT1 or UnrealTextureFormat.DXT3 or UnrealTextureFormat.DXT5 )
+			return DecodeDxtTerrainAlpha( texture.Format, data, w, h );
+
+		var rgba = UnrealTexture.DecodeToRgba8( texture, mip );
+		if ( rgba == null || rgba.Length < pixels * 4 ) return null;
+		var channel = new byte[pixels];
+		for ( int p = 0; p < pixels; p++ ) channel[p] = rgba[p * 4 + 3];
+		return channel;
+	}
+
+	static byte[] DecodeDxtTerrainAlpha( UnrealTextureFormat format, byte[] data, int w, int h )
+	{
+		int blockSize = format == UnrealTextureFormat.DXT1 ? 8 : 16;
+		int blocksWide = (w + 3) >> 2, blocksHigh = (h + 3) >> 2;
+		if ( data.Length < blocksWide * blocksHigh * blockSize ) return null;
+
+		var alpha = new byte[w * h];
+		Span<byte> palette = stackalloc byte[8];
+		for ( int by = 0; by < blocksHigh; by++ )
+		for ( int bx = 0; bx < blocksWide; bx++ )
+		{
+			int offset = (by * blocksWide + bx) * blockSize;
+			ulong bits = BitConverter.ToUInt64( data, offset );
+			if ( format == UnrealTextureFormat.DXT5 )
+			{
+				int a0 = palette[0] = data[offset];
+				int a1 = palette[1] = data[offset + 1];
+				if ( a0 > a1 )
+				{
+					for ( int i = 2; i < 8; i++ ) palette[i] = (byte)(((8 - i) * a0 + (i - 1) * a1) / 7);
+				}
+				else
+				{
+					for ( int i = 2; i < 6; i++ ) palette[i] = (byte)(((6 - i) * a0 + (i - 1) * a1) / 5);
+					palette[6] = 0;
+					palette[7] = 255;
+				}
+			}
+
+			bool transparentDxt1 = format == UnrealTextureFormat.DXT1 && (ushort)bits <= (ushort)(bits >> 16);
+			for ( int y = 0; y < 4 && by * 4 + y < h; y++ )
+			for ( int x = 0; x < 4 && bx * 4 + x < w; x++ )
+			{
+				int p = y * 4 + x;
+				alpha[(by * 4 + y) * w + bx * 4 + x] = format switch
+				{
+					UnrealTextureFormat.DXT5 => palette[(int)((bits >> (16 + p * 3)) & 7)],
+					UnrealTextureFormat.DXT3 => (byte)(((bits >> (p * 4)) & 15) * 17),
+					_ => (byte)(transparentDxt1 && ((bits >> (32 + p * 2)) & 3) == 3 ? 0 : 255)
+				};
+			}
+		}
+		return alpha;
 	}
 
 	sealed class BspBatch( Material material, Material secondaryMaterial = null )

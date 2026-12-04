@@ -243,7 +243,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		// A SoundEvent in a serialized map must be able to reopen map-local samples by name.
 		foreach ( var (relPath, pkg) in EnumeratePackages( "Maps", $"*{MapExtension}", cacheHeaders: false ) )
 			foreach ( var exp in pkg.Exports )
-				if ( exp.ClassName == "Sound" && exp.SerialSize > 0 )
+				if ( exp.ClassName.Equals( "Sound", StringComparison.OrdinalIgnoreCase ) && exp.SerialSize > 0 )
 					RegisterSounds( context, registered, relPath, pkg, exp, embedded: true );
 
 
@@ -340,6 +340,10 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		}
 	}
 
+	/// <summary>Loads a package into memory for a traversal without adding it to the header cache.</summary>
+	public UnrealPackage LoadPackageFull( string relPath, string packageName )
+		=> UnrealPackage.Read( packageName, ReadFileBytes( relPath ), relPath );
+
 	UnrealPackage ReadPackageHeader( string relPath, string packageName )
 	{
 		using var stream = _fileSystem.OpenRead( relPath );
@@ -398,7 +402,10 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 						return true;
 					}
 				}
-				catch { }
+				catch ( Exception ex )
+				{
+					Log.Trace( $"Failed resolving {objRef.PackageName}.{objRef.ObjectPath} in {p}: {ex.Message}" );
+				}
 			}
 		}
 
@@ -484,7 +491,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		lock ( _textureAliasLock ) generation = _textureAliasGeneration;
 		return GetOrBuild( _textureCache, resourceKey, () =>
 		{
-			if ( loadMounted && Texture.Load( alias, false ) is { } mounted ) return mounted;
+			if ( loadMounted && Texture.Load( alias, false ) is { IsError: false } mounted ) return mounted;
 			var texture = build();
 			if ( texture == null ) return null;
 			lock ( _textureAliasLock )
@@ -505,7 +512,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		if ( !TryResolveObject( contextPkg, texRef, ".utx", out var pkg, out var exp, expectedClass: "Texture" ) )
 			return null;
 
-		string keyOut = $"ue2tex/{Ident}/{pkg.PackageName}/{exp.FullName}".ToLowerInvariant();
+		string keyOut = $"ue2tex/{Ident}/{pkg.RelativePath ?? pkg.PackageName}/{exp.FullName}".ToLowerInvariant();
 		if ( IsRegisteredPackage( pkg, "Textures", ".utx" ) && TryGetTextureMountPath( pkg.ResolveRef( exp.Index + 1 ), out var mountPath ) )
 			keyOut = mountPath;
 		textureKey = keyOut;
@@ -586,7 +593,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			return null;
 
 		var material = pkg.ResolveRef( exp.Index + 1 );
-		if ( !MaterialLoader.NeedsZWriteSplit( this, pkg, material, overrides.Translucent ) )
+		if ( !MaterialLoader.NeedsZWriteSplit( this, pkg, material, overrides.Translucent, overrides.Modulated ) )
 		{
 			var single = GetOrCreateMaterial( contextPkg, matRef, overrides );
 			return single != null ? new MaterialPasses( single ) : null;
@@ -609,7 +616,8 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		mountPath = null;
 		if ( sndRef.IsNull ) return false;
 
-		if ( sndRef.LocalExport is { ClassName: "Sound" } exp && sndRef.OwnerPackage is { } owner
+		if ( sndRef.LocalExport is { } exp && exp.ClassName.Equals( "Sound", StringComparison.OrdinalIgnoreCase )
+			&& sndRef.OwnerPackage is { } owner
 			&& IsRegisteredPackage( owner, "Maps", MapExtension ) )
 		{
 			mountPath = $"mount://{Ident}/{SoundPath( owner, exp, true, loop )}.vsnd";

@@ -83,7 +83,9 @@ public sealed partial class MapLoader
 		var rot = UnrealMath.ToRotation( bv.Actor.Rotation );
 		var loc = UnrealMath.ToPosition( bv.Actor.Location );
 		var prePivot = UnrealMath.ToPosition( bv.PrePivot );
-		var scale = BrushScale( bv );
+		var mainScale = BrushScale( bv.MainScale );
+		var postScale = BrushScale( bv.PostScale );
+		var scale = mainScale * postScale;
 		bool negDet = (scale.x * scale.y * scale.z) < 0f;
 
 		for ( int n = 0; n < brush.Nodes.Length; n++ )
@@ -100,8 +102,8 @@ public sealed partial class MapLoader
 				int pIdx = brush.Verts[node.VertPoolIndex + i].PointIndex;
 				if ( pIdx < 0 || pIdx >= brush.Points.Length ) continue;
 
-				var p = (UnrealMath.ToPosition( brush.Points[pIdx] ) - prePivot) * scale;
-				allVerts.Add( loc + (rot * p) );
+				var p = (UnrealMath.ToPosition( brush.Points[pIdx] ) - prePivot) * mainScale;
+				allVerts.Add( loc + (rot * p) * postScale );
 				valid++;
 			}
 
@@ -140,9 +142,9 @@ public sealed partial class MapLoader
 		}
 	}
 
-	static Vector3 BrushScale( UnrealBrushVolume volume )
+	static Vector3 BrushScale( UVec3 axes )
 	{
-		var scale = UnrealMath.ToScale( volume.MainScale ) * UnrealMath.ToScale( volume.PostScale );
+		var scale = UnrealMath.ToScale( axes );
 		if ( MathF.Abs( scale.x ) < 1e-4f ) scale.x = 1f;
 		if ( MathF.Abs( scale.y ) < 1e-4f ) scale.y = 1f;
 		if ( MathF.Abs( scale.z ) < 1e-4f ) scale.z = 1f;
@@ -200,10 +202,14 @@ public sealed partial class MapLoader
 						Stage = source.Stage,
 						InitialWave = source.InitialWave
 					} ).ToList();
+				var invRotation = go.WorldRotation.Inverse;
+				var mainScale = BrushScale( volume.MainScale );
+				var postScale = BrushScale( volume.PostScale );
+				var prePivot = UnrealMath.ToPosition( volume.PrePivot );
 				foreach ( var start in starts )
 				{
-					var pos = go.WorldTransform.PointToLocal( UnrealMath.ToPosition( start.Location ) );
-					pos = pos / BrushScale( volume ) + UnrealMath.ToPosition( volume.PrePivot );
+					var worldOffset = UnrealMath.ToPosition( start.Location ) - go.WorldPosition;
+					var pos = (invRotation * (worldOffset / postScale)) / mainScale + prePivot;
 					if ( BrushContains( brush, pos ) ) checkpoint.PlayerStarts.Add( start.Name );
 				}
 			}
@@ -237,14 +243,27 @@ public sealed partial class MapLoader
 	// A triangle shell misses actors wholly inside the brush. Each solid BSP leaf is convex.
 	static bool AddBrushHulls( ModelBuilder builder, UnrealBspModel brush, UnrealBrushVolume volume )
 	{
-		var scale = BrushScale( volume );
-		var pivot = UnrealMath.ToPosition( volume.PrePivot );
+		const int MaxBrushHullPlanes = 64;
+
+		var mainScale = BrushScale( volume.MainScale );
+		var postScale = BrushScale( volume.PostScale );
+		var prePivot = UnrealMath.ToPosition( volume.PrePivot );
+		var rotation = UnrealMath.ToRotation( volume.Actor.Rotation );
+		var inverse = rotation.Inverse;
+		bool hasNonUniformPostScale = postScale.x != postScale.y || postScale.x != postScale.z;
+
+		Vector3 TransformBrushPoint( Vector3 point )
+		{
+			var scaled = (point - prePivot) * mainScale;
+			return hasNonUniformPostScale ? inverse * ((rotation * scaled) * postScale) : scaled * postScale;
+		}
+
 		if ( brush.Nodes.All( n => n.Front < 0 ) )
 		{
 			// A single convex brush has no front children. Ignore unused texture-base points.
 			var points = brush.Verts.Select( v => v.PointIndex ).Distinct()
 				.Where( i => i >= 0 && i < brush.Points.Length )
-				.Select( i => (UnrealMath.ToPosition( brush.Points[i] ) - pivot) * scale ).ToList();
+				.Select( i => TransformBrushPoint( UnrealMath.ToPosition( brush.Points[i] ) ) ).ToList();
 			if ( points.Count < 4 ) return false;
 			builder.AddCollisionHull( points );
 			return true;
@@ -262,19 +281,31 @@ public sealed partial class MapLoader
 			var node = brush.Nodes[index];
 			var normal = new Vector3( node.Plane.X, -node.Plane.Y, node.Plane.Z );
 			float distance = node.Plane.W * UnrealMath.UnitScale;
-			planes.Add( new Plane( normal, distance ) );
+			bool pushed = TryPushPlane( normal, distance );
 			if ( node.Back >= 0 ) Visit( node.Back );
 			else AddLeaf();
+			if ( pushed ) planes.RemoveAt( planes.Count - 1 );
 			if ( node.Front >= 0 )
 			{
-				planes[^1] = new Plane( -normal, -distance );
+				pushed = TryPushPlane( -normal, -distance );
 				Visit( node.Front );
+				if ( pushed ) planes.RemoveAt( planes.Count - 1 );
 			}
-			planes.RemoveAt( planes.Count - 1 );
+		}
+
+		bool TryPushPlane( Vector3 normal, float distance )
+		{
+			foreach ( var existing in planes )
+				if ( Vector3.Dot( existing.Normal, normal ) > 0.9999f && MathF.Abs( existing.Distance - distance ) < 0.01f )
+					return false;
+			planes.Add( new Plane( normal, distance ) );
+			return true;
 		}
 
 		void AddLeaf()
 		{
+			// Each plane triple is tested against every plane, so bound the cost of a malformed leaf.
+			if ( planes.Count > MaxBrushHullPlanes ) return;
 			var points = new List<Vector3>();
 			for ( int i = 0; i < planes.Count; i++ )
 			for ( int j = i + 1; j < planes.Count; j++ )
@@ -282,7 +313,7 @@ public sealed partial class MapLoader
 			{
 				var point = Plane.GetIntersection( planes[i], planes[j], planes[k] );
 				if ( point is { } v && planes.All( plane => plane.GetDistance( v ) <= 0.01f ) )
-					points.Add( (v - pivot) * scale );
+					points.Add( TransformBrushPoint( v ) );
 			}
 			if ( points.Count < 4 ) return;
 			builder.AddCollisionHull( points );
