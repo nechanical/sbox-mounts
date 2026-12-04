@@ -39,7 +39,7 @@ public struct UeBspVertex( Vector3 position, Vector3 normal, Vector2 texcoord, V
 }
 
 /// <summary>
-/// Loads UE2.5 StaticMesh exports (.usx / embedded .rom) into s&box Models.
+/// Loads UE2.5 StaticMesh exports (.usx / embedded .rom) into s&amp;box Models.
 /// </summary>
 public sealed class StaticMeshLoader( string packageRelPath, string packageName, string exportPath ) : ResourceLoader<UnrealEngine2Mount>
 {
@@ -52,6 +52,22 @@ public sealed class StaticMeshLoader( string packageRelPath, string packageName,
 		return BuildModel( Host, pkg, exp, Path ) ?? Model.Error;
 	}
 
+	protected override async Task<object> LoadAsync()
+	{
+		var (pkg, exp, parsed) = await Task.Run( () =>
+		{
+			var p = Host.LoadPackageByPath( packageRelPath, packageName );
+			var e = p.FindExport( exportPath, expectedClass: "StaticMesh" );
+			if ( e == null ) return (p, (UnrealExport)null, (UnrealStaticMeshData)null);
+			return (p, e, UnrealStaticMesh.Read( p, e ));
+		} );
+
+		await GameTask.MainThread();
+		if ( !Host.IsMounted || !ReferenceEquals( Host.GetByPath( Path ), this ) || exp == null || parsed == null ) return Model.Error;
+
+		return BuildModel( Host, pkg, exp, Path, preloaded: parsed ) ?? Model.Error;
+	}
+
 	public static Model BuildModel(
 		UnrealEngine2Mount host,
 		UnrealPackage pkg,
@@ -61,9 +77,10 @@ public sealed class StaticMeshLoader( string packageRelPath, string packageName,
 		UnrealPackage skinOwnerPkg = null,
 		bool flipWindingForNegativeScale = false,
 		MaterialOverrides overrides = default,
-		UColor[] instanceColors = null )
+		UColor[] instanceColors = null,
+		UnrealStaticMeshData preloaded = null )
 	{
-		var sm = UnrealStaticMesh.Read( pkg, export );
+		var sm = preloaded ?? UnrealStaticMesh.Read( pkg, export );
 		if ( sm.Vertices.Length == 0 || sm.Indices.Length == 0 || sm.Sections.Length == 0 )
 			return null;
 
@@ -128,7 +145,7 @@ public sealed class StaticMeshLoader( string packageRelPath, string packageName,
 			}
 
 			var passes = host.GetOrCreateMaterialPasses( matOwner, matRef, overrides );
-			var mat = passes?.Primary ?? Material.Create( "ue2_fallback", "shaders/ue2.shader" );
+			var mat = passes?.Primary ?? host.GetFallbackMaterial();
 
 			var localVerts = new List<UeStaticVertex>();
 			var localIndices = new List<int>( idxCount );
@@ -212,6 +229,63 @@ public sealed class StaticMeshLoader( string packageRelPath, string packageName,
 		if ( traceIndices.Count >= 3 )
 			builder.AddTraceMesh( tracePoints, traceIndices.ToArray() );
 
+		if ( collisionIndices.Count >= 3 )
+			builder.AddCollisionMesh( solidPoints, collisionIndices.ToArray() );
+
+		return builder.Create();
+	}
+
+	// Collision-only model for placements whose visuals are already baked into a combined static mesh batch.
+	internal static Model BuildCollisionModel( UnrealEngine2Mount host, UnrealPackage pkg, UnrealStaticMeshData sm,
+		string modelName, bool flipWindingForNegativeScale )
+	{
+		if ( sm == null || sm.Vertices.Length == 0 || sm.Indices.Length == 0 || sm.Sections.Length == 0 )
+			return null;
+
+		var allPositions = new Vector3[sm.Vertices.Length];
+		for ( int i = 0; i < sm.Vertices.Length; i++ )
+			allPositions[i] = UnrealMath.ToPosition( sm.Vertices[i].Position );
+
+		var collisionIndices = new List<int>( sm.Indices.Length );
+		var traceIndices = new List<int>( sm.Indices.Length );
+		for ( int s = 0; s < sm.Sections.Length; s++ )
+		{
+			if ( s < sm.Materials.Count && !sm.Materials[s].EnableCollision ) continue;
+			var sec = sm.Sections[s];
+			int idxCount = sec.NumFaces * 3;
+			if ( idxCount <= 0 || sec.FirstIndex + idxCount > sm.Indices.Length ) continue;
+
+			for ( int f = 0; f < sec.NumFaces; f++ )
+			{
+				int baseI = sec.FirstIndex + f * 3;
+				int i0 = sm.Indices[baseI];
+				int i1 = sm.Indices[baseI + 1];
+				int i2 = sm.Indices[baseI + 2];
+				if ( i0 >= sm.Vertices.Length || i1 >= sm.Vertices.Length || i2 >= sm.Vertices.Length ) continue;
+
+				int b = flipWindingForNegativeScale ? i2 : i1;
+				int c = flipWindingForNegativeScale ? i1 : i2;
+				traceIndices.Add( i0 ); traceIndices.Add( b ); traceIndices.Add( c );
+				collisionIndices.Add( i0 ); collisionIndices.Add( b ); collisionIndices.Add( c );
+			}
+		}
+
+		var builder = Model.Builder.WithName( modelName );
+		Vector3[] tracePoints = allPositions, solidPoints = allPositions;
+		if ( (sm.UseSimpleLineCollision || sm.UseSimpleBoxCollision)
+			&& ReadProxy( host, pkg, sm, flipWindingForNegativeScale, out var points, out var triangles ) )
+		{
+			if ( sm.UseSimpleLineCollision ) (tracePoints, traceIndices) = (points, triangles);
+			if ( sm.UseSimpleBoxCollision ) (solidPoints, collisionIndices) = (points, triangles);
+			if ( sm.UseSimpleLineCollision != sm.UseSimpleBoxCollision )
+				builder.WithData( new UeStaticCollisionData { SeparateLineMesh = true } );
+		}
+
+		if ( traceIndices.Count < 3 && collisionIndices.Count < 3 )
+			return null;
+
+		if ( traceIndices.Count >= 3 )
+			builder.AddTraceMesh( tracePoints, traceIndices.ToArray() );
 		if ( collisionIndices.Count >= 3 )
 			builder.AddCollisionMesh( solidPoints, collisionIndices.ToArray() );
 

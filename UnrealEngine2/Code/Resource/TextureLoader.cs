@@ -3,22 +3,57 @@ using UnrealEngine2.Unreal;
 namespace UnrealEngine2;
 
 /// <summary>
-/// Loads UE2/UE2.5 Texture exports (.utx) into s&box Texture instances.
-/// Uploads multi-mip chains in s&box's expected smallest-mip-first order for both
+/// Loads UE2/UE2.5 Texture exports (.utx) into s&amp;box Texture instances.
+/// Uploads multi-mip chains in s&amp;box's expected smallest-mip-first order for both
 /// DXT1/3/5 and uncompressed (RGBA8, P8, L8, G16, RGB8) textures.
 /// </summary>
 public sealed class TextureLoader( string packageRelPath, string packageName, string exportPath ) : ResourceLoader<UnrealEngine2Mount>
 {
+	sealed record PreparedTexture( int Width, int Height, ImageFormat Format, int MipCount, byte[] Data );
+
 	protected override object Load()
 	{
 		var pkg = Host.LoadPackageByPath( packageRelPath, packageName );
-		var exp = pkg.FindExport( exportPath, expectedClass: "Texture" );
+		var exp = pkg.FindExport( exportPath, classPredicate: UnrealEngine2Mount.IsTextureClass );
 		if ( exp == null ) return Texture.White;
 
-		return BuildTexture( pkg, exp, Path ) ?? Texture.White;
+		return BuildTexture( Host, pkg, exp, Path ) ?? Texture.White;
+	}
+
+	protected override async Task<object> LoadAsync()
+	{
+		var (pkg, exp, prepared) = await Task.Run( () =>
+		{
+			var p = Host.LoadPackageByPath( packageRelPath, packageName );
+			var e = p.FindExport( exportPath, classPredicate: UnrealEngine2Mount.IsTextureClass );
+			if ( e == null ) return (p, (UnrealExport)null, (PreparedTexture)null);
+			return (p, e, PrepareTexture( p, e ));
+		} );
+
+		await GameTask.MainThread();
+		if ( !Host.IsMounted || !ReferenceEquals( Host.GetByPath( Path ), this ) || exp == null ) return Texture.White;
+		if ( prepared != null ) return UploadPrepared( prepared, Path );
+		return BuildProceduralFallback( Host, pkg, exp ) ?? Texture.White;
 	}
 
 	public static Texture BuildTexture( UnrealPackage pkg, UnrealExport export, string resourceName )
+	{
+		var prepared = PrepareTexture( pkg, export );
+		return prepared != null ? UploadPrepared( prepared, resourceName ) : null;
+	}
+
+	internal static Texture BuildTexture( UnrealEngine2Mount host, UnrealPackage pkg, UnrealExport export, string resourceName )
+		=> BuildTexture( pkg, export, resourceName ) ?? BuildProceduralFallback( host, pkg, export );
+
+	static Texture BuildProceduralFallback( UnrealEngine2Mount host, UnrealPackage pkg, UnrealExport export )
+	{
+		if ( host == null || export.ClassName.Equals( "Texture", StringComparison.OrdinalIgnoreCase ) )
+			return null;
+		var sourceRef = UnrealTexture.ReadProceduralSourceRef( pkg, export );
+		return sourceRef.IsNull ? null : host.ResolveMaterialToTexture( pkg, sourceRef );
+	}
+
+	static PreparedTexture PrepareTexture( UnrealPackage pkg, UnrealExport export )
 	{
 		var data = UnrealTexture.ReadTexture( pkg, export );
 		if ( data.Mips.Count == 0 )
@@ -41,42 +76,27 @@ public sealed class TextureLoader( string packageRelPath, string packageName, st
 			};
 
 			if ( TryPackCompressedMipsSmallestFirst( data, out var allBytes, out int mipCount ) )
-			{
-				return Texture.Create( width, height, imgFmt )
-					.WithName( resourceName )
-					.WithMips( mipCount )
-					.WithStaticUsage()
-					.WithData( allBytes )
-					.Finish();
-			}
+				return new PreparedTexture( width, height, imgFmt, mipCount, allBytes );
 
-			return Texture.Create( width, height, imgFmt )
-				.WithName( resourceName )
-				.WithStaticUsage()
-				.WithData( PadCompressedMip( mip0, data.Format ) )
-				.Finish();
+			return new PreparedTexture( width, height, imgFmt, 1, PadCompressedMip( mip0, data.Format ) );
 		}
 
 		// Uncompressed / palettized formats -> RGBA8888 (pack full mip chain smallest-first when present)
 		if ( TryPackUncompressedMipsSmallestFirst( data, out var rgbaAll, out int rgbaMips ) )
-		{
-			return Texture.Create( width, height, ImageFormat.RGBA8888 )
-				.WithName( resourceName )
-				.WithMips( rgbaMips )
-				.WithStaticUsage()
-				.WithData( rgbaAll )
-				.Finish();
-		}
+			return new PreparedTexture( width, height, ImageFormat.RGBA8888, rgbaMips, rgbaAll );
 
 		var rgba0 = UnrealTexture.DecodeToRgba8( data, mip0 );
-		if ( rgba0 == null )
-			return null;
+		return rgba0 != null ? new PreparedTexture( width, height, ImageFormat.RGBA8888, 1, rgba0 ) : null;
+	}
 
-		return Texture.Create( width, height, ImageFormat.RGBA8888 )
+	static Texture UploadPrepared( PreparedTexture prepared, string resourceName )
+	{
+		var builder = Texture.Create( prepared.Width, prepared.Height, prepared.Format )
 			.WithName( resourceName )
-			.WithStaticUsage()
-			.WithData( rgba0 )
-			.Finish();
+			.WithStaticUsage();
+		if ( prepared.MipCount > 1 )
+			builder = builder.WithMips( prepared.MipCount );
+		return builder.WithData( prepared.Data ).Finish();
 	}
 
 	internal static Texture BuildCubemap( UnrealEngine2Mount host, UnrealPackage pkg, UnrealExport export, string resourceName )

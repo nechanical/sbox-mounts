@@ -2,8 +2,11 @@ namespace UnrealEngine2;
 
 public sealed partial class UeEmitter
 {
-	const int MaxSimulatedParticles = 160;
+	const int MaxSimulatedParticles = 512;
+	const int MaxMeshParticles = 160;
 	const float MaxStepDt = 0.1f;
+	const float FullDensityDistance = 768f;
+	const float MinDensityDistance = 2560f;
 
 	struct Particle
 	{
@@ -59,6 +62,7 @@ public sealed partial class UeEmitter
 	Vector3 _emitterScale;
 	float _boundsRadius;
 	Vector3 _lastOrigin;
+	int _distanceCap = MaxSimulatedParticles;
 
 	static Material GetBlendMaterial( int blendMode )
 	{
@@ -75,6 +79,7 @@ public sealed partial class UeEmitter
 
 	static int MapDrawStyleToBlendMode( int drawStyle ) => drawStyle switch
 	{
+		0 => 0, // PTDS_Regular (opaque / alpha-masked)
 		1 => 0, // PTDS_AlphaBlend
 		2 => 3, // PTDS_Modulated
 		3 => 1, // PTDS_Translucent (UE2 screen/additive: fires, candles)
@@ -128,7 +133,8 @@ public sealed partial class UeEmitter
 			bool beam = string.Equals( def.ClassName, "BeamEmitter", StringComparison.OrdinalIgnoreCase );
 			if ( !mesh && !beam && !string.Equals( def.ClassName, "SpriteEmitter", StringComparison.OrdinalIgnoreCase ) ) continue;
 
-			int maxP = Math.Clamp( def.MaxParticles > 0 ? def.MaxParticles : 10, 1, MaxSimulatedParticles );
+			int cap = mesh ? MaxMeshParticles : MaxSimulatedParticles;
+			int maxP = Math.Clamp( def.MaxParticles > 0 ? def.MaxParticles : 10, 1, cap );
 			float minLife = MathF.Max( 0.02f, MathF.Min( def.LifetimeMin, def.LifetimeMax ) );
 			float maxLife = MathF.Max( minLife, MathF.Max( def.LifetimeMin, def.LifetimeMax ) );
 			float avgLife = 0.5f * (minLife + maxLife);
@@ -260,10 +266,21 @@ public sealed partial class UeEmitter
 
 		var cam = Scene?.Camera;
 		bool culled = false;
-		if ( CullDistance > 0f && cam != null )
+		_distanceCap = MaxSimulatedParticles;
+		if ( cam != null )
 		{
-			float maxDist = CullDistance * UnrealMath.UnitScale;
-			culled = (cam.WorldPosition - WorldPosition).LengthSquared > maxDist * maxDist;
+			float distSq = (cam.WorldPosition - WorldPosition).LengthSquared;
+			if ( CullDistance > 0f )
+			{
+				float maxDist = CullDistance * UnrealMath.UnitScale;
+				culled = distSq > maxDist * maxDist;
+			}
+			if ( !culled && distSq > FullDensityDistance * FullDensityDistance )
+			{
+				float dist = MathF.Sqrt( distSq );
+				float t = Math.Clamp( (dist - FullDensityDistance) / (MinDensityDistance - FullDensityDistance), 0f, 1f );
+				_distanceCap = Math.Max( 32, (int)MathF.Round( MathX.Lerp( MaxSimulatedParticles, MaxSimulatedParticles * 0.25f, t ) ) );
+			}
 		}
 		if ( _sceneObj != null )
 			_sceneObj.RenderingEnabled = !culled;
@@ -332,6 +349,7 @@ public sealed partial class UeEmitter
 		var accel = def.Acceleration * _emitterScale;
 		if ( rt.IsRelative ) accel = rot * accel;
 		var arr = rt.Particles;
+		int activeCap = Math.Min( arr.Length, Math.Max( 1, _distanceCap ) );
 		bool initial = rt.InitialSpawnsRemaining > 0;
 		bool replaceOnDeath = !initial && rt.RecurringRate <= 0f && def.RespawnDeadParticles;
 		int alive = 0;
@@ -344,7 +362,7 @@ public sealed partial class UeEmitter
 			particle.Age += dt;
 			if ( particle.Age >= particle.Lifetime )
 			{
-				if ( replaceOnDeath )
+				if ( replaceOnDeath && alive < activeCap )
 					SpawnParticle( rt, ref particle, origin, rot, particle.Age - particle.Lifetime );
 				else
 					particle.Alive = false;
@@ -368,7 +386,7 @@ public sealed partial class UeEmitter
 		{
 			double accrued = rt.SpawnAccum + rate * (double)dt;
 			double due = Math.Floor( accrued + 1e-7 );
-			int count = (int)Math.Min( due, arr.Length - alive );
+			int count = (int)Math.Min( due, Math.Max( 0, activeCap - alive ) );
 			if ( initial ) count = Math.Min( count, rt.InitialSpawnsRemaining );
 			rt.SpawnAccum = Math.Max( 0d, accrued - due );
 

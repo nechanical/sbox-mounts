@@ -4,246 +4,311 @@ namespace UnrealEngine2;
 
 public sealed partial class MapLoader
 {
+	const float BakedBatchCellSize = 1024f;
+
 	void BuildStaticMeshes( UnrealPackage pkg, List<UnrealStaticMeshPlacement> placements, UnrealSkyZone sky,
 		bool onlySkyZone, GameObject parent, List<ProjectorMesh> projectorReceivers = null,
 		HashSet<string> ambientSoundOwners = null, List<BakedLightSample> probeSamples = null )
 	{
 		var modelCache = new Dictionary<string, Model>( StringComparer.OrdinalIgnoreCase );
+		var collisionModelCache = new Dictionary<(UnrealObjectRef, bool), Model>();
 		var lineModels = new Dictionary<(UnrealObjectRef, bool), Model>();
 		var parsedStaticMeshes = new Dictionary<(string, int), UnrealStaticMeshData>();
-		var bakedBatches = new Dictionary<string, StaticMeshBatch>( StringComparer.OrdinalIgnoreCase );
+		var bakedCells = new Dictionary<(int X, int Y), Dictionary<string, StaticMeshBatch>>();
+		var warnedMeshes = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
 		int localModelIndex = 0;
 
 		UnrealStaticMeshData ReadStaticMeshCached( UnrealPackage meshPkg, UnrealExport meshExp )
 		{
 			var key = (meshPkg.RelativePath ?? meshPkg.PackageName, meshExp.Index);
 			if ( !parsedStaticMeshes.TryGetValue( key, out var data ) )
-				parsedStaticMeshes[key] = data = UnrealStaticMesh.Read( meshPkg, meshExp );
+			{
+				try
+				{
+					data = UnrealStaticMesh.Read( meshPkg, meshExp );
+				}
+				catch ( Exception ex )
+				{
+					if ( warnedMeshes.Add( $"{meshPkg.PackageName}.{meshExp.FullName}" ) )
+						Log.Warning( $"Skipping unreadable static mesh {meshPkg.PackageName}.{meshExp.FullName}: {ex.Message}" );
+					data = null;
+				}
+				parsedStaticMeshes[key] = data;
+			}
 			return data;
 		}
 
 		foreach ( var sm in placements )
 		{
-			bool inSky = IsInSkyZone( sky, sm.RegionZoneRef, sm.RegionZoneNumber );
-			if ( onlySkyZone != inSky )
-				continue;
-
-			// An interactive actor remains addressable even when hidden, collapsed or missing its mesh.
-			GameObject actorRoot = null;
-			if ( sm.GameplayActor != null )
+			try
 			{
-				actorRoot = PlaceActor( sm.GameplayActor, parent );
-				AddInteractiveMeshMetadata( pkg, actorRoot, sm.GameplayActor );
-			}
-			bool wantsCollision = !onlySkyZone && (actorRoot != null || (sm.CollideActors && sm.BlockActors));
-			if ( (sm.Hidden && !wantsCollision) || sm.MeshRef.IsNull )
-				continue;
+				bool inSky = IsInSkyZone( sky, sm.RegionZoneRef, sm.RegionZoneNumber );
+				if ( onlySkyZone != inSky )
+					continue;
 
-			float sx = sm.DrawScale * sm.DrawScale3D.X;
-			float sy = sm.DrawScale * sm.DrawScale3D.Y;
-			float sz = sm.DrawScale * sm.DrawScale3D.Z;
-			if ( MathF.Abs( sx ) < 1e-4f || MathF.Abs( sy ) < 1e-4f || MathF.Abs( sz ) < 1e-4f )
-				continue;
-
-			bool skeletal = string.Equals( sm.MeshRef.ClassName, "SkeletalMesh", StringComparison.OrdinalIgnoreCase );
-			bool hasOverrides = sm.SkinOverrides != null && sm.SkinOverrides.Length > 0
-				&& sm.SkinOverrides.Any( s => !s.IsNull );
-			bool negativeDet = (sx * sy * sz) < 0f;
-			bool needsFlippedCollision = wantsCollision && negativeDet;
-			bool hasAmbientOwner = ambientSoundOwners != null && ambientSoundOwners.Contains( sm.Name );
-			bool hasBakedColors = !skeletal && !sm.Hidden && !sm.Unlit && actorRoot == null
-				&& sm.VertexColors != null && sm.VertexColors.Length > 0;
-			bool batchVisual = hasBakedColors && !hasAmbientOwner;
-
-			var scale = new Vector3( sx, sy, sz );
-			var pivotOffset = -UnrealMath.ToPosition( sm.PrePivot ) * scale;
-			var meshRot = UnrealMath.ToRotation( sm.Rotation );
-			var meshPos = UnrealMath.ToPosition( sm.Location ) + meshRot * pivotOffset;
-			var worldTransform = new Transform( meshPos, meshRot, scale );
-			bool receivesProjectors = projectorReceivers != null && !onlySkyZone && !sm.Hidden && !skeletal && actorRoot == null;
-
-			bool didBatchVisual = false;
-			if ( batchVisual
-				&& Host.TryResolveObject( pkg, sm.MeshRef, ".usx", out var bMeshPkg, out var bMeshExp, expectedClass: "StaticMesh" ) )
-			{
-				var meshData = ReadStaticMeshCached( bMeshPkg, bMeshExp );
-				if ( meshData.Vertices.Length > 0 && meshData.Vertices.Length == sm.VertexColors.Length && meshData.Indices.Length > 0 )
+				// An interactive actor remains addressable even when hidden, collapsed or missing its mesh.
+				GameObject actorRoot = null;
+				if ( sm.GameplayActor != null )
 				{
-					didBatchVisual = AppendBakedStaticMesh( pkg, bMeshPkg, sm, meshData, meshPos, meshRot, scale, negativeDet,
-						bakedBatches, onlySkyZone ? null : probeSamples );
-					if ( didBatchVisual && !wantsCollision && !hasAmbientOwner )
+					actorRoot = PlaceActor( sm.GameplayActor, parent );
+					AddInteractiveMeshMetadata( pkg, actorRoot, sm.GameplayActor );
+				}
+				bool wantsCollision = !onlySkyZone && (actorRoot != null || (sm.CollideActors && sm.BlockActors));
+				if ( (sm.Hidden && !wantsCollision) || sm.MeshRef.IsNull )
+					continue;
+
+				float sx = sm.DrawScale * sm.DrawScale3D.X;
+				float sy = sm.DrawScale * sm.DrawScale3D.Y;
+				float sz = sm.DrawScale * sm.DrawScale3D.Z;
+				if ( MathF.Abs( sx ) < 1e-4f || MathF.Abs( sy ) < 1e-4f || MathF.Abs( sz ) < 1e-4f )
+					continue;
+
+				bool skeletal = string.Equals( sm.MeshRef.ClassName, "SkeletalMesh", StringComparison.OrdinalIgnoreCase );
+				bool hasOverrides = sm.SkinOverrides != null && sm.SkinOverrides.Length > 0
+					&& sm.SkinOverrides.Any( s => !s.IsNull );
+				bool negativeDet = (sx * sy * sz) < 0f;
+				bool needsFlippedCollision = wantsCollision && negativeDet;
+				bool hasAmbientOwner = ambientSoundOwners != null && ambientSoundOwners.Contains( sm.Name );
+				bool hasBakedColors = !skeletal && !sm.Hidden && !sm.Unlit && actorRoot == null
+					&& sm.VertexColors != null && sm.VertexColors.Length > 0;
+				bool batchVisual = hasBakedColors && !hasAmbientOwner;
+
+				var scale = new Vector3( sx, sy, sz );
+				var pivotOffset = -UnrealMath.ToPosition( sm.PrePivot ) * scale;
+				var meshRot = UnrealMath.ToRotation( sm.Rotation );
+				var meshPos = UnrealMath.ToPosition( sm.Location ) + meshRot * pivotOffset;
+				var worldTransform = new Transform( meshPos, meshRot, scale );
+				bool receivesProjectors = projectorReceivers != null && !onlySkyZone && !sm.Hidden && !skeletal && actorRoot == null;
+
+				bool didBatchVisual = false;
+				UnrealPackage batchedMeshPkg = null;
+				UnrealStaticMeshData batchedMeshData = null;
+				if ( batchVisual
+					&& Host.TryResolveObject( pkg, sm.MeshRef, ".usx", out var bMeshPkg, out var bMeshExp, expectedClass: "StaticMesh" ) )
+				{
+					var meshData = ReadStaticMeshCached( bMeshPkg, bMeshExp );
+					if ( meshData != null && meshData.Vertices.Length > 0 && meshData.Vertices.Length == sm.VertexColors.Length && meshData.Indices.Length > 0 )
 					{
-						if ( receivesProjectors )
-							projectorReceivers.Add( new ProjectorMesh( sm, worldTransform, ProjectorMeshBounds( meshData, worldTransform ) ) );
-						continue;
+						var cellKey = onlySkyZone
+							? (0, 0)
+							: ((int)MathF.Floor( meshPos.x / BakedBatchCellSize ), (int)MathF.Floor( meshPos.y / BakedBatchCellSize ));
+						if ( !bakedCells.TryGetValue( cellKey, out var cellBatches ) )
+							bakedCells[cellKey] = cellBatches = new Dictionary<string, StaticMeshBatch>( StringComparer.OrdinalIgnoreCase );
+
+						didBatchVisual = AppendBakedStaticMesh( pkg, bMeshPkg, sm, meshData, meshPos, meshRot, scale, negativeDet,
+							cellBatches, onlySkyZone ? null : probeSamples );
+						if ( didBatchVisual )
+						{
+							batchedMeshPkg = bMeshPkg;
+							batchedMeshData = meshData;
+							if ( !wantsCollision && !hasAmbientOwner )
+							{
+								if ( receivesProjectors )
+									projectorReceivers.Add( new ProjectorMesh( sm, worldTransform, ProjectorMeshBounds( meshData, worldTransform ) ) );
+								continue;
+							}
+						}
 					}
 				}
-			}
 
-			bool individualBaked = hasBakedColors && !didBatchVisual;
-			var lighting = new MaterialOverrides( Unlit: sm.Unlit, AmbientGlow: sm.AmbientGlow / 255f, VertexLighting: individualBaked );
-			bool hasLightingOverride = sm.Unlit || sm.AmbientGlow > 0 || individualBaked;
-
-			string overrideKey = hasOverrides
-				? string.Join( ',', sm.SkinOverrides.Select( s => $"{s.OwnerPackage?.PackageName ?? s.PackageName}.{s.ObjectPath}" ) )
-				: string.Empty;
-
-			string cacheKey = individualBaked
-				? $"__baked__|{sm.Name}|{localModelIndex}"
-				: $"{sm.MeshRef.PackageName}.{sm.MeshRef.ObjectPath}|{overrideKey}|{(needsFlippedCollision ? 1 : 0)}|{(sm.Unlit ? 1 : 0)}|{sm.AmbientGlow}";
-
-			if ( !modelCache.TryGetValue( cacheKey, out var model ) )
-			{
-				if ( skeletal )
+				Model model = null;
+				if ( didBatchVisual && wantsCollision && batchedMeshData != null )
 				{
-					if ( !hasOverrides && Host.TryGetSkeletalMeshMountPath( sm.MeshRef, out var path ) )
-						model = Model.Load( path );
-					else if ( Host.TryResolveObject( pkg, sm.MeshRef, ".ukx", out var owner, out var export, expectedClass: "SkeletalMesh" ) )
+					// Visuals are already baked into the cell batch; build a collision-only model without render meshes or materials.
+					var colKey = (sm.MeshRef, needsFlippedCollision);
+					if ( !collisionModelCache.TryGetValue( colKey, out model ) )
 					{
-						model = SkeletalMeshLoader.BuildModel( Host, owner, export, $"{ModelPrefix}/sk/{localModelIndex++}", sm.SkinOverrides, pkg );
+						model = StaticMeshLoader.BuildCollisionModel( Host, batchedMeshPkg, batchedMeshData,
+							$"{ModelPrefix}/col/{collisionModelCache.Count}", needsFlippedCollision );
+						collisionModelCache[colKey] = model;
 						if ( model != null ) _generatedModels.Add( model );
 					}
 				}
-				else if ( !hasOverrides && !needsFlippedCollision && !hasLightingOverride && !sm.MeshRef.IsLocal
-					&& Host.TryGetStaticMeshMountPath( sm.MeshRef, out var mountPath ) )
-				{
-					model = Model.Load( mountPath );
-				}
-				else if ( Host.TryResolveObject( pkg, sm.MeshRef, ".usx", out var meshPkg, out var meshExp, expectedClass: "StaticMesh" ) )
-				{
-					string localName = $"{ModelPrefix}/sm/{localModelIndex++}";
-					model = StaticMeshLoader.BuildModel(
-						Host,
-						meshPkg,
-						meshExp,
-						localName,
-						hasOverrides ? sm.SkinOverrides : null,
-						skinOwnerPkg: pkg,
-						flipWindingForNegativeScale: needsFlippedCollision,
-						overrides: lighting,
-						instanceColors: individualBaked ? sm.VertexColors : null );
-
-					if ( model != null )
-						_generatedModels.Add( model );
-				}
-
-				modelCache[cacheKey] = model;
-			}
-
-			if ( model == null || model == Model.Error )
-				continue;
-
-			if ( receivesProjectors )
-				projectorReceivers.Add( new ProjectorMesh( sm, worldTransform, model.Bounds.Transform( worldTransform ) ) );
-
-			var go = actorRoot;
-			if ( actorRoot == null )
-			{
-				go = new GameObject( true, sm.Name ) { Parent = parent, IsStatic = true };
-				go.LocalRotation = meshRot;
-				go.LocalPosition = meshPos;
-			}
-			else if ( sm.PrePivot != default )
-			{
-				// Rotate the actor around its UE hinge. Only the mesh origin is offset.
-				go = new GameObject( true, "Mesh" ) { Parent = actorRoot, LocalPosition = pivotOffset, LocalRotation = Rotation.Identity };
-				CopyInteractiveTags( actorRoot, go );
-			}
-			go.LocalScale = scale;
-
-			if ( !sm.Hidden && !didBatchVisual )
-			{
-				ModelRenderer mr;
-				if ( skeletal )
-				{
-					var skin = go.AddComponent<SkinnedModelRenderer>();
-					skin.Model = model;
-					if ( !string.IsNullOrEmpty( sm.InitialAnimation ) )
-					{
-						skin.UseAnimGraph = false;
-						skin.Sequence.Name = sm.InitialAnimation;
-						skin.Sequence.Looping = true;
-					}
-					mr = skin;
-				}
 				else
 				{
-					mr = go.AddComponent<ModelRenderer>();
-					mr.Model = model;
-				}
-				if ( onlySkyZone ) mr.RenderType = ModelRenderer.ShadowRenderType.Off;
-			}
+					bool individualBaked = hasBakedColors && !didBatchVisual;
+					var lighting = new MaterialOverrides( Unlit: sm.Unlit, AmbientGlow: sm.AmbientGlow / 255f, VertexLighting: individualBaked );
+					bool hasLightingOverride = sm.Unlit || sm.AmbientGlow > 0 || individualBaked;
 
-			if ( wantsCollision )
-			{
-				bool separate = model.GetData<UeStaticCollisionData>()?.SeparateLineMesh == true;
-				bool ray = sm.BlockZeroExtentTraces, sweep = sm.BlockNonZeroExtentTraces;
-				if ( sweep || (ray && !separate) || !sm.BlockActors )
-				{
-					var body = separate && ray && sweep ? CollisionChild( go, "Movement" ) : go;
-					AddCollider( body, model, !separate && ray, sweep );
-				}
-				if ( separate && ray && sm.BlockActors )
-				{
-					var key = (sm.MeshRef, needsFlippedCollision);
-					if ( !lineModels.TryGetValue( key, out var line ) )
+					string overrideKey = hasOverrides
+						? string.Join( ',', sm.SkinOverrides.Select( s => $"{s.OwnerPackage?.PackageName ?? s.PackageName}.{s.ObjectPath}" ) )
+						: string.Empty;
+
+					string cacheKey = individualBaked
+						? $"__baked__|{sm.Name}|{localModelIndex}"
+						: $"{sm.MeshRef.PackageName}.{sm.MeshRef.ObjectPath}|{overrideKey}|{(needsFlippedCollision ? 1 : 0)}|{(sm.Unlit ? 1 : 0)}|{sm.AmbientGlow}";
+
+					if ( !modelCache.TryGetValue( cacheKey, out model ) )
 					{
-						if ( Host.TryResolveObject( pkg, sm.MeshRef, ".usx", out var owner, out var export, expectedClass: "StaticMesh" ) )
-							line = StaticMeshLoader.BuildLineCollider( Host, owner, export, $"{ModelPrefix}/lines/{lineModels.Count}", needsFlippedCollision );
-						lineModels.Add( key, line );
-						if ( line != null ) _generatedModels.Add( line );
+						if ( skeletal )
+						{
+							if ( !hasOverrides && Host.TryGetSkeletalMeshMountPath( sm.MeshRef, out var path ) )
+								model = Model.Load( path );
+							else if ( Host.TryResolveObject( pkg, sm.MeshRef, ".ukx", out var owner, out var export, expectedClass: "SkeletalMesh" ) )
+							{
+								model = SkeletalMeshLoader.BuildModel( Host, owner, export, $"{ModelPrefix}/sk/{localModelIndex++}", sm.SkinOverrides, pkg );
+								if ( model != null ) _generatedModels.Add( model );
+							}
+						}
+						else if ( !hasOverrides && !needsFlippedCollision && !hasLightingOverride && !sm.MeshRef.IsLocal
+							&& Host.TryGetStaticMeshMountPath( sm.MeshRef, out var mountPath ) )
+						{
+							model = Model.Load( mountPath );
+						}
+						else if ( Host.TryResolveObject( pkg, sm.MeshRef, ".usx", out var meshPkg, out var meshExp, expectedClass: "StaticMesh" ) )
+						{
+							string localName = $"{ModelPrefix}/sm/{localModelIndex++}";
+							model = StaticMeshLoader.BuildModel(
+								Host,
+								meshPkg,
+								meshExp,
+								localName,
+								hasOverrides ? sm.SkinOverrides : null,
+								skinOwnerPkg: pkg,
+								flipWindingForNegativeScale: needsFlippedCollision,
+								overrides: lighting,
+								instanceColors: individualBaked ? sm.VertexColors : null );
+
+							if ( model != null )
+								_generatedModels.Add( model );
+						}
+
+						modelCache[cacheKey] = model;
 					}
-					if ( line != null ) AddCollider( sweep ? CollisionChild( go, "Line" ) : go, line, true, false );
 				}
 
-				void AddCollider( GameObject owner, Model shape, bool lines, bool hulls )
+				if ( model == null || model == Model.Error )
+					continue;
+
+				if ( receivesProjectors )
 				{
-					if ( actorRoot != null && owner != go ) CopyInteractiveTags( actorRoot, owner );
-					UeCollision.SetExtentTags( owner, lines, hulls );
-					var col = owner.AddComponent<ModelCollider>( false );
-					col.Model = shape;
-					col.Static = actorRoot == null;
-					col.IsTrigger = !sm.BlockActors;
-					col.Enabled = sm.CollideActors;
+					var bounds = batchedMeshData != null
+						? ProjectorMeshBounds( batchedMeshData, worldTransform )
+						: model.Bounds.Transform( worldTransform );
+					projectorReceivers.Add( new ProjectorMesh( sm, worldTransform, bounds ) );
 				}
+
+				var go = actorRoot;
+				if ( actorRoot == null )
+				{
+					go = new GameObject( true, sm.Name ) { Parent = parent, IsStatic = true };
+					go.LocalRotation = meshRot;
+					go.LocalPosition = meshPos;
+				}
+				else if ( sm.PrePivot != default )
+				{
+					// Rotate the actor around its UE hinge. Only the mesh origin is offset.
+					go = new GameObject( true, "Mesh" ) { Parent = actorRoot, LocalPosition = pivotOffset, LocalRotation = Rotation.Identity };
+					CopyInteractiveTags( actorRoot, go );
+				}
+				go.LocalScale = scale;
+
+				if ( !sm.Hidden && !didBatchVisual )
+				{
+					ModelRenderer mr;
+					if ( skeletal )
+					{
+						var skin = go.AddComponent<SkinnedModelRenderer>();
+						skin.Model = model;
+						if ( !string.IsNullOrEmpty( sm.InitialAnimation ) )
+						{
+							skin.UseAnimGraph = false;
+							skin.Sequence.Name = sm.InitialAnimation;
+							skin.Sequence.Looping = true;
+						}
+						mr = skin;
+					}
+					else
+					{
+						mr = go.AddComponent<ModelRenderer>();
+						mr.Model = model;
+					}
+					if ( onlySkyZone ) mr.RenderType = ModelRenderer.ShadowRenderType.Off;
+				}
+
+				if ( wantsCollision )
+				{
+					bool separate = model.GetData<UeStaticCollisionData>()?.SeparateLineMesh == true;
+					bool ray = sm.BlockZeroExtentTraces, sweep = sm.BlockNonZeroExtentTraces;
+					if ( sweep || (ray && !separate) || !sm.BlockActors )
+					{
+						var body = separate && ray && sweep ? CollisionChild( go, "Movement" ) : go;
+						AddCollider( body, model, !separate && ray, sweep );
+					}
+					if ( separate && ray && sm.BlockActors )
+					{
+						var key = (sm.MeshRef, needsFlippedCollision);
+						if ( !lineModels.TryGetValue( key, out var line ) )
+						{
+							if ( Host.TryResolveObject( pkg, sm.MeshRef, ".usx", out var owner, out var export, expectedClass: "StaticMesh" ) )
+								line = StaticMeshLoader.BuildLineCollider( Host, owner, export, $"{ModelPrefix}/lines/{lineModels.Count}", needsFlippedCollision );
+							lineModels.Add( key, line );
+							if ( line != null ) _generatedModels.Add( line );
+						}
+						if ( line != null ) AddCollider( sweep ? CollisionChild( go, "Line" ) : go, line, true, false );
+					}
+
+					void AddCollider( GameObject owner, Model shape, bool lines, bool hulls )
+					{
+						if ( actorRoot != null && owner != go ) CopyInteractiveTags( actorRoot, owner );
+						UeCollision.SetExtentTags( owner, lines, hulls );
+						var col = owner.AddComponent<ModelCollider>( false );
+						col.Model = shape;
+						col.Static = actorRoot == null;
+						col.IsTrigger = !sm.BlockActors;
+						col.Enabled = sm.CollideActors;
+					}
+				}
+			}
+			catch ( Exception ex )
+			{
+				Log.Warning( $"Skipping mesh placement {pkg.PackageName}.{sm.Name}: {ex.Message}" );
 			}
 		}
 
-		if ( bakedBatches.Count > 0 )
+		if ( bakedCells.Count > 0 )
 		{
-			var builder = Model.Builder.WithName( $"{ModelPrefix}/staticmeshes" );
-			int meshCount = 0;
-			foreach ( var batch in bakedBatches.Values )
-			{
-				if ( batch.Vertices.Count == 0 || batch.Indices.Count < 3 ) continue;
-				var bounds = new BBox( batch.Min, batch.Max );
-				var mesh = new Mesh( batch.Material ) { Bounds = bounds };
-				mesh.CreateVertexBuffer( batch.Vertices.Count, batch.Vertices );
-				mesh.CreateIndexBuffer( batch.Indices.Count, batch.Indices );
-				builder.AddMesh( mesh );
-				meshCount++;
+			var batchRoot = bakedCells.Count > 1
+				? new GameObject( true, onlySkyZone ? "SkyStaticMeshes" : "WorldStaticMeshes" ) { Parent = parent, IsStatic = true }
+				: null;
 
-				if ( batch.SecondaryMaterial != null )
+			foreach ( var (cell, cellBatches) in bakedCells )
+			{
+				string cellSuffix = bakedCells.Count > 1 ? $"_{cell.X}_{cell.Y}" : string.Empty;
+				var builder = Model.Builder.WithName( $"{ModelPrefix}/staticmeshes{cellSuffix}" );
+				int meshCount = 0;
+				foreach ( var batch in cellBatches.Values )
 				{
-					var transMesh = new Mesh( batch.SecondaryMaterial ) { Bounds = bounds };
-					transMesh.CreateVertexBuffer( batch.Vertices.Count, batch.Vertices );
-					transMesh.CreateIndexBuffer( batch.Indices.Count, batch.Indices );
-					builder.AddMesh( transMesh );
+					if ( batch.Vertices.Count == 0 || batch.Indices.Count < 3 ) continue;
+					var bounds = new BBox( batch.Min, batch.Max );
+					var mesh = new Mesh( batch.Material ) { Bounds = bounds };
+					mesh.CreateVertexBuffer( batch.Vertices.Count, batch.Vertices );
+					mesh.CreateIndexBuffer( batch.Indices.Count, batch.Indices );
+					builder.AddMesh( mesh );
+					meshCount++;
+
+					if ( batch.SecondaryMaterial != null )
+					{
+						var transMesh = new Mesh( batch.SecondaryMaterial ) { Bounds = bounds };
+						transMesh.CreateVertexBuffer( batch.Vertices.Count, batch.Vertices );
+						transMesh.CreateIndexBuffer( batch.Indices.Count, batch.Indices );
+						builder.AddMesh( transMesh );
+					}
 				}
-			}
 
-			if ( meshCount > 0 )
-			{
-				var combinedModel = builder.Create();
-				_generatedModels.Add( combinedModel );
-				var go = new GameObject( true, onlySkyZone ? "SkyStaticMeshes" : "WorldStaticMeshes" )
+				if ( meshCount > 0 )
 				{
-					Parent = parent,
-					IsStatic = true
-				};
-				var mr = go.AddComponent<ModelRenderer>();
-				mr.Model = combinedModel;
-				if ( onlySkyZone ) mr.RenderType = ModelRenderer.ShadowRenderType.Off;
+					var combinedModel = builder.Create();
+					_generatedModels.Add( combinedModel );
+					var go = new GameObject( true, onlySkyZone ? $"SkyStaticMeshes{cellSuffix}" : $"WorldStaticMeshes{cellSuffix}" )
+					{
+						Parent = batchRoot ?? parent,
+						IsStatic = true
+					};
+					var mr = go.AddComponent<ModelRenderer>();
+					mr.Model = combinedModel;
+					if ( onlySkyZone ) mr.RenderType = ModelRenderer.ShadowRenderType.Off;
+				}
 			}
 		}
 	}

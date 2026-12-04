@@ -14,8 +14,10 @@ public sealed partial class MapLoader
 		var embeddedMeshes = new Dictionary<UnrealObjectRef, Model>();
 		foreach ( var em in emitters )
 		{
-			if ( onlySkyZone != IsInSkyZone( sky, em.RegionZoneRef, em.RegionZoneNumber ) )
-				continue;
+			try
+			{
+				if ( onlySkyZone != IsInSkyZone( sky, em.RegionZoneRef, em.RegionZoneNumber ) )
+					continue;
 
 			group ??= new GameObject( true, "MapEmitters" ) { Parent = parent, LocalPosition = Vector3.Zero, LocalRotation = Rotation.Identity };
 			var go = new GameObject( true, em.Name ) { Parent = group, IsStatic = true };
@@ -69,7 +71,14 @@ public sealed partial class MapLoader
 					else if ( !embeddedMeshes.TryGetValue( sub.StaticMeshRef, out mesh )
 						&& Host.TryResolveObject( pkg, sub.StaticMeshRef, ".usx", out var owner, out var meshExport, expectedClass: "StaticMesh" ) )
 					{
-						mesh = StaticMeshLoader.BuildModel( Host, owner, meshExport, $"{ModelPrefix}/particles/{owner.PackageName}/{meshExport.FullName}".ToLowerInvariant() );
+						try
+						{
+							mesh = StaticMeshLoader.BuildModel( Host, owner, meshExport, $"{ModelPrefix}/particles/{owner.PackageName}/{meshExport.FullName}".ToLowerInvariant() );
+						}
+						catch ( Exception ex )
+						{
+							Log.Warning( $"Skipping particle static mesh {owner.PackageName}.{meshExport.FullName}: {ex.Message}" );
+						}
 						embeddedMeshes[sub.StaticMeshRef] = mesh;
 						if ( mesh != null ) _generatedModels.Add( mesh );
 					}
@@ -160,6 +169,11 @@ public sealed partial class MapLoader
 			}
 			comp.SubEmitters = subs;
 			comp.Enabled = true;
+			}
+			catch ( Exception ex )
+			{
+				Log.Warning( $"Skipping emitter {pkg.PackageName}.{em.Name}: {ex.Message}" );
+			}
 		}
 	}
 

@@ -28,10 +28,49 @@ public sealed class PackageSoundLoader : ResourceLoader<UnrealEngine2Mount>
 	protected override object Load()
 	{
 		var pkg = Host.LoadPackageByPath( _packageRelPath, _packageName );
-		var exp = pkg.FindExport( _exportPath, "Sound" );
+		var exp = pkg.FindExport( _exportPath, classPredicate: UnrealEngine2Mount.IsSoundExportClass );
 		if ( exp == null ) return null;
 
-		return BuildSound( pkg, exp, Path, _loop );
+		return BuildSound( Host, pkg, exp, Path, _loop );
+	}
+
+	protected override async Task<object> LoadAsync()
+	{
+		var (pkg, exp, wav) = await Task.Run( () =>
+		{
+			var p = Host.LoadPackageByPath( _packageRelPath, _packageName );
+			var e = p.FindExport( _exportPath, classPredicate: UnrealEngine2Mount.IsSoundExportClass );
+			if ( e == null ) return (p, (UnrealExport)null, (byte[])null);
+			var snd = UnrealSound.Read( p, e );
+			var prepared = snd?.Data is { Length: > 0 } ? PrepareWav( snd.Data, _loop ) : null;
+			return (p, e, prepared);
+		} );
+
+		await GameTask.MainThread();
+		if ( !Host.IsMounted || !ReferenceEquals( Host.GetByPath( Path ), this ) || exp == null ) return null;
+		if ( wav != null )
+		{
+			var path = Path.EndsWith( ".vsnd", StringComparison.OrdinalIgnoreCase ) ? Path : Path + ".vsnd";
+			return SoundFile.FromWav( path, wav, new SoundFile.LoadOptions { Loop = _loop } );
+		}
+		if ( exp.ClassName.Equals( "ProceduralSound", StringComparison.OrdinalIgnoreCase ) )
+		{
+			var baseRef = UnrealSound.ReadBaseSoundRef( pkg, exp );
+			if ( !baseRef.IsNull ) return Host.GetOrCreateSound( pkg, baseRef, _loop );
+		}
+		return null;
+	}
+
+	internal static SoundFile BuildSound( UnrealEngine2Mount host, UnrealPackage pkg, UnrealExport exp, string resourceName, bool loop )
+	{
+		var direct = BuildSound( pkg, exp, resourceName, loop );
+		if ( direct != null ) return direct;
+		if ( host != null && exp.ClassName.Equals( "ProceduralSound", StringComparison.OrdinalIgnoreCase ) )
+		{
+			var baseRef = UnrealSound.ReadBaseSoundRef( pkg, exp );
+			if ( !baseRef.IsNull ) return host.GetOrCreateSound( pkg, baseRef, loop );
+		}
+		return null;
 	}
 
 	public static SoundFile BuildSound( UnrealPackage pkg, UnrealExport exp, string resourceName, bool loop )
@@ -143,6 +182,16 @@ public sealed class OggSoundLoader( string relPath ) : ResourceLoader<UnrealEngi
 	{
 		var data = Host.ReadFileBytes( relPath );
 		if ( data == null || data.Length == 0 )
+			return null;
+
+		return SoundFile.FromOgg( Path, data );
+	}
+
+	protected override async Task<object> LoadAsync()
+	{
+		var data = await Task.Run( () => Host.ReadFileBytes( relPath ) );
+		await GameTask.MainThread();
+		if ( !Host.IsMounted || !ReferenceEquals( Host.GetByPath( Path ), this ) || data == null || data.Length == 0 )
 			return null;
 
 		return SoundFile.FromOgg( Path, data );

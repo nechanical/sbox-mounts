@@ -483,105 +483,112 @@ public static class UnrealLevel
 		var templates = new Dictionary<UnrealExport, List<UnrealProperty>>();
 		foreach ( var exp in actors )
 		{
-			if ( !classes.TryGetValue( exp.ClassIndex, out var cls ) )
-				classes[exp.ClassIndex] = cls = UnrealActorClass.Resolve( table, pkg.ResolveRef( exp.ClassIndex ), exp.ClassName, resolveSuper, resolveClass, templates );
-			if ( cls.Kind == null && actorIndices == null ) continue;
-			var (actor, reader) = ReadMapActor( pkg, exp );
-			var beamTag = actor.Properties.GetString( "Tag" );
-			if ( !string.IsNullOrEmpty( beamTag ) && !beamTag.Equals( exp.ClassName, StringComparison.OrdinalIgnoreCase ) && !beamTag.Equals( "None", StringComparison.OrdinalIgnoreCase ) )
+			try
 			{
-				if ( !beamTargets.TryGetValue( beamTag, out var positions ) )
-					beamTargets[beamTag] = positions = new();
-				positions.Add( actor.Location );
+				if ( !classes.TryGetValue( exp.ClassIndex, out var cls ) )
+					classes[exp.ClassIndex] = cls = UnrealActorClass.Resolve( table, pkg.ResolveRef( exp.ClassIndex ), exp.ClassName, resolveSuper, resolveClass, templates );
+				if ( cls.Kind == null && actorIndices == null ) continue;
+				var (actor, reader) = ReadMapActor( pkg, exp );
+				var beamTag = actor.Properties.GetString( "Tag" );
+				if ( !string.IsNullOrEmpty( beamTag ) && !beamTag.Equals( exp.ClassName, StringComparison.OrdinalIgnoreCase ) && !beamTag.Equals( "None", StringComparison.OrdinalIgnoreCase ) )
+				{
+					if ( !beamTargets.TryGetValue( beamTag, out var positions ) )
+						beamTargets[beamTag] = positions = new();
+					positions.Add( actor.Location );
+				}
+				if ( cls.Kind == null ) continue;
+				actor = actor with { Spec = table.Find( exp.ClassName ), SceneTag = cls.Spec?.Tag };
+				cls.ApplyDefaults( actor.Properties );
+				if ( ReadAmbientSoundActor( pkg, exp, reader, actor.Properties ) is { } sound ) ambientSounds.Add( sound );
+				if ( cls.Role is { } role )
+				{
+					if ( ReadBrushVolume( pkg, reader, actor, role ) is { } volume )
+						(role.Blocks ? blockingVolumes : gameplayVolumes).Add( volume );
+					continue;
+				}
+				switch ( cls.Spec?.Kind )
+				{
+					case UnrealActorKind.Actor:
+					case UnrealActorKind.StaticMesh:
+					case UnrealActorKind.Decoration:
+					case UnrealActorKind.Mover:
+					case UnrealActorKind.WeldableDoor:
+					case UnrealActorKind.TraderDoor:
+					case UnrealActorKind.Destructible:
+					case UnrealActorKind.Glass:
+					{
+						var sm = ReadStaticMeshActor( pkg, exp, reader, actor, cls );
+						if ( sm != null ) staticMeshes.Add( sm );
+						break;
+					}
+
+					case UnrealActorKind.Marker:
+					case UnrealActorKind.UseTrigger:
+					case UnrealActorKind.DirectionPointer:
+					case UnrealActorKind.MusicTrigger:
+					case UnrealActorKind.Pickup:
+						pointActors.Add( actor );
+						break;
+
+					case UnrealActorKind.Teleporter:
+						pointActors.Add( actor with { Spec = cls.Spec } );
+						break;
+
+					case UnrealActorKind.Light:
+					{
+						var light = ReadLightActor( pkg, exp, actor.Properties );
+						if ( light != null ) lights.Add( light );
+						break;
+					}
+
+					case UnrealActorKind.PlayerStart:
+					{
+						var ps = ReadPlayerStart( exp, actor.Properties );
+						if ( ps != null ) playerStarts.Add( ps );
+						break;
+					}
+
+					case UnrealActorKind.Terrain:
+					{
+						var terrain = ReadTerrainActor( pkg, exp, reader, actor.Properties );
+						if ( terrain != null ) terrains.Add( terrain );
+						break;
+					}
+
+					case UnrealActorKind.Zone:
+					{
+						if ( exp.ClassName.Equals( "LevelInfo", StringComparison.OrdinalIgnoreCase ) && !string.IsNullOrWhiteSpace( actor.Properties.GetString( "Song" ) ) )
+							levelMusic = actor;
+						zoneFogs.Add( ParseZoneFog( exp, actor.Properties ) );
+						break;
+					}
+
+					case UnrealActorKind.SkyZone:
+					{
+						skyZone ??= ReadSkyZone( exp, actor.Properties );
+						break;
+					}
+
+					case UnrealActorKind.Emitter:
+					{
+						var em = ReadEmitterActor( pkg, exp, reader, actor.Properties );
+						if ( em != null ) emitters.Add( em );
+						break;
+					}
+
+					case UnrealActorKind.Projector:
+					case UnrealActorKind.BloodSplatter:
+					{
+						var proj = ReadProjectorActor( pkg, exp, actor.Properties, actor.Spec?.Kind == UnrealActorKind.BloodSplatter );
+						if ( proj != null ) projectors.Add( proj );
+						break;
+					}
+
+				}
 			}
-			if ( cls.Kind == null ) continue;
-			actor = actor with { Spec = table.Find( exp.ClassName ), SceneTag = cls.Spec?.Tag };
-			cls.ApplyDefaults( actor.Properties );
-			if ( ReadAmbientSoundActor( pkg, exp, reader, actor.Properties ) is { } sound ) ambientSounds.Add( sound );
-			if ( cls.Role is { } role )
+			catch ( Exception ex )
 			{
-				if ( ReadBrushVolume( pkg, reader, actor, role ) is { } volume )
-					(role.Blocks ? blockingVolumes : gameplayVolumes).Add( volume );
-				continue;
-			}
-			switch ( cls.Spec?.Kind )
-			{
-				case UnrealActorKind.Actor:
-				case UnrealActorKind.StaticMesh:
-				case UnrealActorKind.Decoration:
-				case UnrealActorKind.Mover:
-				case UnrealActorKind.WeldableDoor:
-				case UnrealActorKind.TraderDoor:
-				case UnrealActorKind.Destructible:
-				case UnrealActorKind.Glass:
-				{
-					var sm = ReadStaticMeshActor( pkg, exp, reader, actor, cls );
-					if ( sm != null ) staticMeshes.Add( sm );
-					break;
-				}
-
-				case UnrealActorKind.Marker:
-				case UnrealActorKind.UseTrigger:
-				case UnrealActorKind.DirectionPointer:
-				case UnrealActorKind.MusicTrigger:
-				case UnrealActorKind.Pickup:
-					pointActors.Add( actor );
-					break;
-
-				case UnrealActorKind.Teleporter:
-					pointActors.Add( actor with { Spec = cls.Spec } );
-					break;
-
-				case UnrealActorKind.Light:
-				{
-					var light = ReadLightActor( pkg, exp, actor.Properties );
-					if ( light != null ) lights.Add( light );
-					break;
-				}
-
-				case UnrealActorKind.PlayerStart:
-				{
-					var ps = ReadPlayerStart( exp, actor.Properties );
-					if ( ps != null ) playerStarts.Add( ps );
-					break;
-				}
-
-				case UnrealActorKind.Terrain:
-				{
-					var terrain = ReadTerrainActor( pkg, exp, reader, actor.Properties );
-					if ( terrain != null ) terrains.Add( terrain );
-					break;
-				}
-
-				case UnrealActorKind.Zone:
-				{
-					if ( exp.ClassName.Equals( "LevelInfo", StringComparison.OrdinalIgnoreCase ) && !string.IsNullOrWhiteSpace( actor.Properties.GetString( "Song" ) ) )
-						levelMusic = actor;
-					zoneFogs.Add( ParseZoneFog( exp, actor.Properties ) );
-					break;
-				}
-
-				case UnrealActorKind.SkyZone:
-				{
-					skyZone ??= ReadSkyZone( exp, actor.Properties );
-					break;
-				}
-
-				case UnrealActorKind.Emitter:
-				{
-					var em = ReadEmitterActor( pkg, exp, reader, actor.Properties );
-					if ( em != null ) emitters.Add( em );
-					break;
-				}
-
-				case UnrealActorKind.Projector:
-				case UnrealActorKind.BloodSplatter:
-				{
-					var proj = ReadProjectorActor( pkg, exp, actor.Properties, actor.Spec?.Kind == UnrealActorKind.BloodSplatter );
-					if ( proj != null ) projectors.Add( proj );
-					break;
-				}
-
+				Log.Warning( $"Skipping unreadable actor {pkg.PackageName}.{exp.FullName} ({exp.ClassName}): {ex.Message}" );
 			}
 		}
 
@@ -607,6 +614,33 @@ public static class UnrealLevel
 			ZoneFogs = zoneFogs,
 			SkyZone = skyZone
 		};
+	}
+
+	/// <summary>
+	/// Fast metadata-only lookup for a map's LevelSummary/LevelInfo Title string.
+	/// </summary>
+	public static string ReadMapTitle( UnrealPackage pkg )
+	{
+		foreach ( var exp in pkg.Exports )
+		{
+			if ( !exp.ClassName.Equals( "LevelSummary", StringComparison.OrdinalIgnoreCase )
+				&& !exp.ClassName.Equals( "LevelInfo", StringComparison.OrdinalIgnoreCase ) )
+				continue;
+
+			try
+			{
+				var r = pkg.CreateExportReader( exp, maxBytes: 8192 );
+				var props = pkg.ReadObjectHeader( r, exp );
+				var title = props.GetString( "Title" );
+				if ( !string.IsNullOrWhiteSpace( title ) && !title.Equals( "Untitled", StringComparison.OrdinalIgnoreCase ) )
+					return title.Trim();
+			}
+			catch ( Exception ex )
+			{
+				Log.Warning( $"Failed reading map title for {pkg.PackageName}.{exp.FullName}: {ex.Message}" );
+			}
+		}
+		return null;
 	}
 
 	/// <summary>
@@ -740,7 +774,7 @@ public static class UnrealLevel
 			}
 			catch ( Exception ex )
 			{
-				Log.Trace( $"Failed reading level references for {pkg.PackageName}.{lvl.FullName}: {ex.Message}" );
+				Log.Warning( $"Failed reading level references for {pkg.PackageName}.{lvl.FullName}: {ex.Message}" );
 			}
 		}
 
@@ -983,11 +1017,14 @@ public static class UnrealLevel
 						int w = r.ReadInt32();
 						int h = r.ReadInt32();
 						_ = r.ReadInt32(); // Revision
+						const int MaxLightMapAtlasSide = 4096;
+						int atlasW = mip0.Length > 0 ? Math.Clamp( w, 1, MaxLightMapAtlasSide ) : 512;
+						int atlasH = mip0.Length > 0 ? Math.Clamp( h, 1, MaxLightMapAtlasSide ) : 512;
 						lightMapTextures[t] = new BspLightMapTexture
 						{
 							Format = fmt,
-							Width = mip0.Length > 0 ? w : 512,
-							Height = mip0.Length > 0 ? h : 512,
+							Width = atlasW,
+							Height = atlasH,
 							Mip0Data = mip0,
 							LightMapIndices = lmIndices
 						};
@@ -996,7 +1033,7 @@ public static class UnrealLevel
 			}
 			catch ( Exception ex )
 			{
-				Log.Trace( $"Failed reading BSP lighting for {pkg.PackageName}.{export.FullName}: {ex.Message}" );
+				Log.Warning( $"Failed reading BSP lighting for {pkg.PackageName}.{export.FullName}: {ex.Message}" );
 				sections = Array.Empty<BspSection>();
 				lightMaps = Array.Empty<BspLightMap>();
 				lightMapTextures = Array.Empty<BspLightMapTexture>();
@@ -1111,7 +1148,7 @@ public static class UnrealLevel
 		}
 		catch ( Exception ex )
 		{
-			Log.Trace( $"Failed reading static mesh instance colors for {pkg.PackageName}.{exp.FullName}: {ex.Message}" );
+			Log.Warning( $"Failed reading static mesh instance colors for {pkg.PackageName}.{exp.FullName}: {ex.Message}" );
 			return Array.Empty<UColor>();
 		}
 	}
@@ -1324,7 +1361,7 @@ public static class UnrealLevel
 		}
 		catch ( Exception ex )
 		{
-			Log.Trace( $"Failed reading terrain data for {pkg.PackageName}.{exp.FullName}: {ex.Message}" );
+			Log.Warning( $"Failed reading terrain data for {pkg.PackageName}.{exp.FullName}: {ex.Message}" );
 			if ( serializedVerts.Length == 0 )
 				serializedVerts = Array.Empty<UVec3>();
 			vertexColors = Array.Empty<UColor>();
@@ -1586,7 +1623,7 @@ public static class UnrealLevel
 				}
 				catch ( Exception ex )
 				{
-					Log.Trace( $"Failed reading emitter {owner.PackageName}.{subExp.FullName} for {pkg.PackageName}.{exp.FullName}: {ex.Message}" );
+					Log.Warning( $"Failed reading emitter {owner.PackageName}.{subExp.FullName} for {pkg.PackageName}.{exp.FullName}: {ex.Message}" );
 					subEmitters.Add( new UnrealSubEmitter { ClassName = subExp.ClassName, Disabled = true } );
 				}
 			}

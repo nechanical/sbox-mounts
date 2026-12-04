@@ -13,6 +13,14 @@ public sealed class UnrealSoundData
 /// </summary>
 public static class UnrealSound
 {
+	public static UnrealObjectRef ReadBaseSoundRef( UnrealPackage pkg, UnrealExport export )
+	{
+		var r = pkg.CreateExportReader( export, maxBytes: 4096 );
+		var props = pkg.ReadObjectHeader( r, export );
+		var baseSound = props.Find( "BaseSound" );
+		return baseSound != null && baseSound.IntValue != 0 ? pkg.ResolveRef( baseSound.IntValue ) : default;
+	}
+
 	public static UnrealSoundData Read( UnrealPackage pkg, UnrealExport export )
 	{
 		var r = pkg.CreateExportReader( export );

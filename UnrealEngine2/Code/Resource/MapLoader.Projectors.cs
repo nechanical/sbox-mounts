@@ -21,7 +21,9 @@ public sealed partial class MapLoader
 
 		foreach ( var projector in projectors )
 		{
-			if ( IsInSkyZone( sky, projector.RegionZoneRef, projector.RegionZoneNumber ) ) continue;
+			try
+			{
+				if ( IsInSkyZone( sky, projector.RegionZoneRef, projector.RegionZoneNumber ) ) continue;
 
 			bool isBlood = projector.IsBloodSplatter;
 			var go = new GameObject( true, projector.Name ) { Parent = parent, IsStatic = true };
@@ -115,8 +117,16 @@ public sealed partial class MapLoader
 						var reference = mesh.Placement.MeshRef;
 						if ( !meshData.TryGetValue( reference, out var data ) )
 						{
-							data = Host.TryResolveObject( pkg, reference, ".usx", out var owner, out var export, expectedClass: "StaticMesh" )
-								? UnrealStaticMesh.Read( owner, export ) : null;
+							try
+							{
+								data = Host.TryResolveObject( pkg, reference, ".usx", out var owner, out var export, expectedClass: "StaticMesh" )
+									? UnrealStaticMesh.Read( owner, export ) : null;
+							}
+							catch ( Exception ex )
+							{
+								Log.Warning( $"Skipping projector receiver mesh {reference.PackageName}.{reference.ObjectPath}: {ex.Message}" );
+								data = null;
+							}
 							meshData[reference] = data;
 						}
 						if ( data != null ) ClipMesh( mesh.Transform, data, volume, projector.ProjectOnBackfaces, triangles );
@@ -127,6 +137,11 @@ public sealed partial class MapLoader
 					triangles.RemoveRange( MaxProjectorVertices, triangles.Count - MaxProjectorVertices );
 			}
 			component.Enabled = true;
+			}
+			catch ( Exception ex )
+			{
+				Log.Warning( $"Skipping projector {pkg.PackageName}.{projector.Name}: {ex.Message}" );
+			}
 		}
 	}
 

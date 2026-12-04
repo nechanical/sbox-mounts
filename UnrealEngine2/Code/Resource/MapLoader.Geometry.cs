@@ -242,21 +242,35 @@ public sealed partial class MapLoader
 
 		foreach ( var terrain in terrains )
 		{
-			if ( !Host.TryResolveObject( pkg, terrain.HeightmapRef, ".utx", out var hmPkg, out var hmExp, expectedClass: "Texture" ) )
-				continue;
+			try
+			{
+				BuildTerrain( pkg, terrain, projectorReceivers, probeSamples, MaxSplatLayers );
+			}
+			catch ( Exception ex )
+			{
+				Log.Warning( $"Skipping terrain {pkg.PackageName}.{terrain.Name}: {ex.Message}" );
+			}
+		}
+	}
+
+	void BuildTerrain( UnrealPackage pkg, UnrealTerrainActor terrain, List<ProjectorTerrain> projectorReceivers,
+		List<BakedLightSample> probeSamples, int MaxSplatLayers )
+	{
+			if ( !Host.TryResolveObject( pkg, terrain.HeightmapRef, ".utx", out var hmPkg, out var hmExp, classPredicate: UnrealEngine2Mount.IsTextureClass ) )
+				return;
 
 			var hm = UnrealTexture.ReadTexture( hmPkg, hmExp );
-			if ( hm.Mips.Count == 0 ) continue;
+			if ( hm.Mips.Count == 0 ) return;
 
 			var mip = hm.Mips[0];
 			int w = mip.Width;
 			int h = mip.Height;
-			if ( w < 2 || h < 2 || w > 1024 || h > 1024 ) continue;
+			if ( w < 2 || h < 2 || w > 1024 || h > 1024 ) return;
 
 			bool hasSerializedVerts = terrain.SerializedVertices != null && terrain.SerializedVertices.Length == w * h;
 			bool isG16 = hm.Format == UnrealTextureFormat.G16 && mip.Data.Length >= w * h * 2;
 			bool is8Bit = mip.Data.Length >= w * h;
-			if ( !hasSerializedVerts && !isG16 && !is8Bit ) continue;
+			if ( !hasSerializedVerts && !isG16 && !is8Bit ) return;
 
 			float sz = terrain.TerrainScale.Z / 256f;
 			// UE2 ATerrainInfo centers the grid at w/2, h/2 (not (w-1)/2)
@@ -366,7 +380,7 @@ public sealed partial class MapLoader
 			}
 
 			if ( indices.Count < 3 )
-				continue;
+				return;
 
 			// Build unified vertex buffer storing grid-space (px, py) in TexCoord for exact splatmap & per-layer UVs
 			bool hasBakedVertexColors = terrain.VertexColors != null && terrain.VertexColors.Length == w * h
@@ -406,7 +420,7 @@ public sealed partial class MapLoader
 			for ( int li = 1; li < layerCount; li++ )
 			{
 				var aRef = terrain.Layers[li].AlphaMapRef;
-				if ( aRef.IsNull || !Host.TryResolveObject( pkg, aRef, ".utx", out var aPkg, out var aExp, expectedClass: "Texture" ) )
+				if ( aRef.IsNull || !Host.TryResolveObject( pkg, aRef, ".utx", out var aPkg, out var aExp, classPredicate: UnrealEngine2Mount.IsTextureClass ) )
 					continue;
 				var aTex = UnrealTexture.ReadTexture( aPkg, aExp );
 				if ( aTex.Mips.Count == 0 ) continue;
@@ -525,7 +539,6 @@ public sealed partial class MapLoader
 			var col = go.AddComponent<ModelCollider>();
 			col.Model = model;
 			col.Static = true;
-		}
 	}
 
 	static byte[] DecodeTerrainAlphaMap( UnrealTextureData texture, UnrealMipmap mip )

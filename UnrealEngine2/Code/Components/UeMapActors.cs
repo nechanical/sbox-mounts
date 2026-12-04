@@ -32,8 +32,9 @@ public sealed class UePlayerStart : UeMapActor
 	}
 }
 
-public sealed class UeMover : UeMapActor
+public sealed partial class UeMover : UeMapActor, Component.IPressable
 {
+	[Property] public bool AutoDrive { get; set; } = true;
 	[Property] public string Group { get; set; }
 	[Property] public bool IsDoor { get; set; }
 	[Property] public bool IsTraderDoor { get; set; }

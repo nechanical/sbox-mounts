@@ -93,21 +93,24 @@ public sealed partial class MapLoader
 		Dictionary<byte, UnrealZoneFog> zonesByNumber = null;
 		var result = new DecodedLightMap[bsp.LightMapTextures.Length];
 
+		const int MaxLightMapAtlasSide = 4096;
 		foreach ( int t in usedTextures )
 		{
 			var lmt = bsp.LightMapTextures[t];
-			int w = lmt.Width > 0 ? lmt.Width : 512;
-			int h = lmt.Height > 0 ? lmt.Height : 512;
+			int w = Math.Clamp( lmt.Width > 0 ? lmt.Width : 512, 1, MaxLightMapAtlasSide );
+			int h = Math.Clamp( lmt.Height > 0 ? lmt.Height : 512, 1, MaxLightMapAtlasSide );
+			long rgbaBytes = (long)w * h * 4L;
 			byte[] rgba = null;
 
 			if ( lmt.Mip0Data.Length > 0 && lmt.Format is UnrealTextureFormat.DXT3 or UnrealTextureFormat.DXT1 )
 			{
 				rgba = DecodeDxtLightMap( lmt.Mip0Data, w, h, isDxt3: lmt.Format == UnrealTextureFormat.DXT3 );
 			}
-			else if ( lmt.Mip0Data.Length >= w * h * 4 && lmt.Format == UnrealTextureFormat.RGBA8 )
+			else if ( lmt.Format == UnrealTextureFormat.RGBA8 && lmt.Mip0Data.Length >= rgbaBytes )
 			{
-				rgba = new byte[w * h * 4];
-				for ( int p = 0; p < w * h; p++ )
+				rgba = new byte[rgbaBytes];
+				int pixelCount = w * h;
+				for ( int p = 0; p < pixelCount; p++ )
 				{
 					rgba[p * 4 + 0] = lmt.Mip0Data[p * 4 + 2];
 					rgba[p * 4 + 1] = lmt.Mip0Data[p * 4 + 1];
@@ -157,12 +160,14 @@ public sealed partial class MapLoader
 				var nrm = UnrealMath.ToDirection( rawNrm ).Normal;
 				if ( nrm.LengthSquared < 0.001f ) nrm = Vector3.Up;
 
-				int stepX = Math.Max( 1, lm.SizeX / 2 );
-				int stepY = Math.Max( 1, lm.SizeY / 2 );
-				for ( int ly = stepY / 2; ly < lm.SizeY; ly += stepY )
+				int clampedSizeX = Math.Min( lm.SizeX, decoded.Width );
+				int clampedSizeY = Math.Min( lm.SizeY, decoded.Height );
+				int stepX = Math.Max( 1, clampedSizeX / 2 );
+				int stepY = Math.Max( 1, clampedSizeY / 2 );
+				for ( int ly = stepY / 2; ly < clampedSizeY; ly += stepY )
 				{
 					int ay = Math.Clamp( lm.OffsetY + ly, 0, decoded.Height - 1 );
-					for ( int lx = stepX / 2; lx < lm.SizeX; lx += stepX )
+					for ( int lx = stepX / 2; lx < clampedSizeX; lx += stepX )
 					{
 						int ax = Math.Clamp( lm.OffsetX + lx, 0, decoded.Width - 1 );
 						int off = (ay * decoded.Width + ax) * 4;
@@ -186,13 +191,15 @@ public sealed partial class MapLoader
 
 	static byte[] DecodeDxtLightMap( byte[] data, int w, int h, bool isDxt3 )
 	{
+		if ( w <= 0 || h <= 0 || w > 4096 || h > 4096 )
+			return null;
 		int blockSize = isDxt3 ? 16 : 8;
 		int bw = (w + 3) >> 2;
 		int bh = (h + 3) >> 2;
-		if ( data.Length < bw * bh * blockSize )
+		if ( (long)data.Length < (long)bw * bh * blockSize )
 			return null;
 
-		var rgba = new byte[w * h * 4];
+		var rgba = new byte[(long)w * h * 4L];
 		Span<(byte r, byte g, byte b)> pal = stackalloc (byte, byte, byte)[4];
 
 		for ( int by = 0; by < bh; by++ )
@@ -308,15 +315,22 @@ public sealed partial class MapLoader
 				amb = new Vector3( hc.r * s, hc.g * s, hc.b * s );
 			}
 
-			for ( int y = 0; y < lm.SizeY; y++ )
+			int sizeX = Math.Min( lm.SizeX, width );
+			int sizeY = Math.Min( lm.SizeY, height );
+			int minY = Math.Max( 0, -lm.OffsetY );
+			int maxY = Math.Min( sizeY, height - lm.OffsetY );
+			int minX = Math.Max( 0, -lm.OffsetX );
+			int maxX = Math.Min( sizeX, width - lm.OffsetX );
+			if ( minX >= maxX || minY >= maxY )
+				continue;
+
+			for ( int y = minY; y < maxY; y++ )
 			{
 				int ay = lm.OffsetY + y;
-				if ( ay < 0 || ay >= height ) continue;
 
-				for ( int x = 0; x < lm.SizeX; x++ )
+				for ( int x = minX; x < maxX; x++ )
 				{
 					int ax = lm.OffsetX + x;
-					if ( ax < 0 || ax >= width ) continue;
 
 					float px = lm.Base.X + x * lm.AxisX.X + y * lm.AxisY.X;
 					float py = lm.Base.Y + x * lm.AxisX.Y + y * lm.AxisY.Y;
@@ -387,19 +401,21 @@ public sealed partial class MapLoader
 			}
 
 			// 1-texel gutter pad into unwritten neighbor pixels so bilinear filtering doesn't bleed black borders
-			for ( int y = -1; y <= lm.SizeY; y++ )
+			int padMinY = Math.Max( -1, -lm.OffsetY );
+			int padMaxY = Math.Min( sizeY, height - 1 - lm.OffsetY );
+			int padMinX = Math.Max( -1, -lm.OffsetX );
+			int padMaxX = Math.Min( sizeX, width - 1 - lm.OffsetX );
+			for ( int y = padMinY; y <= padMaxY; y++ )
 			{
 				int ay = lm.OffsetY + y;
-				if ( ay < 0 || ay >= height ) continue;
-				int sy = lm.OffsetY + Math.Clamp( y, 0, lm.SizeY - 1 );
-				for ( int x = -1; x <= lm.SizeX; x++ )
+				int sy = Math.Clamp( lm.OffsetY + Math.Clamp( y, 0, sizeY - 1 ), 0, height - 1 );
+				for ( int x = padMinX; x <= padMaxX; x++ )
 				{
-					if ( x >= 0 && x < lm.SizeX && y >= 0 && y < lm.SizeY ) continue;
+					if ( x >= 0 && x < sizeX && y >= 0 && y < sizeY ) continue;
 					int ax = lm.OffsetX + x;
-					if ( ax < 0 || ax >= width ) continue;
 					int pIdx = ay * width + ax;
 					if ( written[pIdx] ) continue;
-					int sx = lm.OffsetX + Math.Clamp( x, 0, lm.SizeX - 1 );
+					int sx = Math.Clamp( lm.OffsetX + Math.Clamp( x, 0, sizeX - 1 ), 0, width - 1 );
 					int src = (sy * width + sx) * 4;
 					int dst = pIdx * 4;
 					rgba[dst + 0] = rgba[src + 0];
@@ -706,15 +722,120 @@ public sealed partial class MapLoader
 		var controller = go.AddComponent<UeZoneFogController>( false );
 		controller.Fog = fog;
 		controller.Zones = settings.Values.ToList();
-		controller.Nodes = bsp.Nodes.Select( n => new UeFogBspNode
-		{
-			Plane = new Vector4( n.Plane.X, -n.Plane.Y, n.Plane.Z, n.Plane.W * UnrealMath.UnitScale ),
-			Back = n.Back,
-			Front = n.Front,
-			BackZone = n.Zone0,
-			FrontZone = n.Zone1
-		} ).ToList();
+		controller.Nodes = PruneFogBspNodes( bsp.Nodes );
 		controller.Enabled = true;
+	}
+
+	/// <summary>
+	/// Collapses BSP subtrees whose leaves all share one zone number so only zone-classifying
+	/// planes are serialized into the scene, preserving exact ZoneAt(pos) results.
+	/// </summary>
+	internal static List<UeFogBspNode> PruneFogBspNodes( BspNode[] nodes )
+	{
+		if ( nodes == null || nodes.Length == 0 ) return new();
+
+		var uniformZone = new int[nodes.Length];
+		Array.Fill( uniformZone, -2 );
+		var visitState = new byte[nodes.Length]; // 0 = unvisited, 1 = visiting, 2 = done
+		var postOrder = new Stack<(int Index, bool Expanded)>();
+		postOrder.Push( (0, false) );
+
+		while ( postOrder.Count > 0 )
+		{
+			var (idx, expanded) = postOrder.Pop();
+			if ( idx < 0 || idx >= nodes.Length ) continue;
+
+			if ( !expanded )
+			{
+				if ( visitState[idx] != 0 ) continue;
+				visitState[idx] = 1;
+				postOrder.Push( (idx, true) );
+				var n = nodes[idx];
+				if ( n.Back >= 0 && n.Back < nodes.Length && visitState[n.Back] == 0 )
+					postOrder.Push( (n.Back, false) );
+				if ( n.Front >= 0 && n.Front < nodes.Length && visitState[n.Front] == 0 )
+					postOrder.Push( (n.Front, false) );
+			}
+			else
+			{
+				var n = nodes[idx];
+				int backZone = n.Back < 0 || n.Back >= nodes.Length
+					? n.Zone0
+					: (visitState[n.Back] == 2 ? uniformZone[n.Back] : -1);
+				int frontZone = n.Front < 0 || n.Front >= nodes.Length
+					? n.Zone1
+					: (visitState[n.Front] == 2 ? uniformZone[n.Front] : -1);
+				uniformZone[idx] = backZone >= 0 && backZone == frontZone ? backZone : -1;
+				visitState[idx] = 2;
+			}
+		}
+
+		// If the entire tree collapses to one zone, emit one trivial leaf node returning it.
+		if ( uniformZone[0] >= 0 )
+		{
+			byte z = (byte)uniformZone[0];
+			return [new UeFogBspNode { Plane = Vector4.Zero, Back = -1, Front = -1, BackZone = z, FrontZone = z }];
+		}
+
+		var oldToNew = new Dictionary<int, int>();
+		var kept = new List<int>();
+		var queue = new Queue<int>();
+		oldToNew[0] = 0;
+		kept.Add( 0 );
+		queue.Enqueue( 0 );
+
+		while ( queue.Count > 0 )
+		{
+			int idx = queue.Dequeue();
+			var n = nodes[idx];
+			if ( n.Back >= 0 && n.Back < nodes.Length && uniformZone[n.Back] < 0 && !oldToNew.ContainsKey( n.Back ) )
+			{
+				oldToNew[n.Back] = kept.Count;
+				kept.Add( n.Back );
+				queue.Enqueue( n.Back );
+			}
+			if ( n.Front >= 0 && n.Front < nodes.Length && uniformZone[n.Front] < 0 && !oldToNew.ContainsKey( n.Front ) )
+			{
+				oldToNew[n.Front] = kept.Count;
+				kept.Add( n.Front );
+				queue.Enqueue( n.Front );
+			}
+		}
+
+		var result = new List<UeFogBspNode>( kept.Count );
+		foreach ( int idx in kept )
+		{
+			var n = nodes[idx];
+			int back = -1;
+			byte backZone = n.Zone0;
+			if ( n.Back >= 0 && n.Back < nodes.Length )
+			{
+				if ( uniformZone[n.Back] >= 0 )
+					backZone = (byte)uniformZone[n.Back];
+				else if ( oldToNew.TryGetValue( n.Back, out int mapped ) )
+					back = mapped;
+			}
+
+			int front = -1;
+			byte frontZone = n.Zone1;
+			if ( n.Front >= 0 && n.Front < nodes.Length )
+			{
+				if ( uniformZone[n.Front] >= 0 )
+					frontZone = (byte)uniformZone[n.Front];
+				else if ( oldToNew.TryGetValue( n.Front, out int mapped ) )
+					front = mapped;
+			}
+
+			result.Add( new UeFogBspNode
+			{
+				Plane = new Vector4( n.Plane.X, -n.Plane.Y, n.Plane.Z, n.Plane.W * UnrealMath.UnitScale ),
+				Back = back,
+				Front = front,
+				BackZone = backZone,
+				FrontZone = frontZone
+			} );
+		}
+		return result;
 	}
 
 	/// <summary>
@@ -730,19 +851,29 @@ public sealed partial class MapLoader
 		return f;
 	}
 
-	void BuildSkybox3D( UnrealSkyZone sky, List<UnrealPlayerStart> starts )
+	void BuildSkybox3D( UnrealPackage pkg, UnrealLevelData level )
 	{
+		var sky = level.SkyZone;
 		if ( sky == null )
 			return;
 
 		string skyPath = $"mount://{Host.Ident}/maps/{_mapName.ToLowerInvariant()}_skybox{Host.MapExtension}.scene";
-		var skyScene = SceneFile.Load( skyPath );
+		SceneFile skyScene;
+		Host.SetPendingSkyboxLevel( _mapName, pkg, level );
+		try
+		{
+			skyScene = SceneFile.Load( skyPath );
+		}
+		finally
+		{
+			Host.ClearPendingSkyboxLevel( _mapName );
+		}
 		if ( skyScene == null )
 			return;
 
 		// UE2 SkyZoneInfo is rotation-only (zero translation parallax) and evaluates its skybox
 		// fog in unscaled skybox-room units. Anchor Skybox3D at scale 1 to the camera via UeSkyAnchor.
-		var start = starts.FirstOrDefault( ps => ps.Enabled );
+		var start = level.PlayerStarts.FirstOrDefault( ps => ps.Enabled );
 		Vector3 initialPos = start != null ? UnrealMath.ToPosition( start.Location ) : Vector3.Zero;
 		var go = new GameObject( true, "Skybox3D" )
 		{

@@ -14,67 +14,74 @@ public sealed partial class MapLoader
 		foreach ( var batch in batches )
 		{
 			var volume = batch.First();
-			bool individual = batch.Key.Individual != null;
-			var builder = Model.Builder.WithName( $"{ModelPrefix}/blockers/{volume.Actor.Name.ToLowerInvariant()}" );
-			GameObject go;
-			if ( individual )
+			try
 			{
-				var brush = ReadBrush( pkg, volume );
-				if ( brush == null || !AddBrushHulls( builder, brush, volume ) ) continue;
-				go = PlaceActor( volume.Actor, null );
-			}
-			else
-			{
-				var verts = new List<Vector3>();
-				var indices = new List<int>();
-				foreach ( var bv in batch )
+				bool individual = batch.Key.Individual != null;
+				var builder = Model.Builder.WithName( $"{ModelPrefix}/blockers/{volume.Actor.Name.ToLowerInvariant()}" );
+				GameObject go;
+				if ( individual )
 				{
-					var brush = ReadBrush( pkg, bv );
-					if ( brush != null ) AddStaticBrush( bv, brush, verts, indices );
+					var brush = ReadBrush( pkg, volume );
+					if ( brush == null || !AddBrushHulls( builder, brush, volume ) ) continue;
+					go = PlaceActor( volume.Actor, null );
 				}
-				if ( indices.Count == 0 ) continue;
-				builder.AddCollisionMesh( verts.ToArray(), indices.ToArray() );
-				string name = (volume.BlockZeroExtentTraces, volume.BlockNonZeroExtentTraces) switch
+				else
 				{
-					(true, true) => "BlockingVolumes_Solid",
-					(true, false) => "BlockingVolumes_ZeroExtent",
-					(false, true) => "BlockingVolumes_NonZeroExtent",
-					_ => "BlockingVolumes_NoTraces"
-				};
-				if ( !names.Add( name ) ) name += $"_{volume.Actor.Name}";
-				go = new GameObject( true, name );
-			}
+					var verts = new List<Vector3>();
+					var indices = new List<int>();
+					foreach ( var bv in batch )
+					{
+						var brush = ReadBrush( pkg, bv );
+						if ( brush != null ) AddStaticBrush( bv, brush, verts, indices );
+					}
+					if ( indices.Count == 0 ) continue;
+					builder.AddCollisionMesh( verts.ToArray(), indices.ToArray() );
+					string name = (volume.BlockZeroExtentTraces, volume.BlockNonZeroExtentTraces) switch
+					{
+						(true, true) => "BlockingVolumes_Solid",
+						(true, false) => "BlockingVolumes_ZeroExtent",
+						(false, true) => "BlockingVolumes_NonZeroExtent",
+						_ => "BlockingVolumes_NoTraces"
+					};
+					if ( !names.Add( name ) ) name += $"_{volume.Actor.Name}";
+					go = new GameObject( true, name );
+				}
 
-			go.IsStatic = !volume.IsToggleable;
-			go.Tags.Add( "ue2_blocking_volume" );
-			go.Tags.Add( volume.Role.Tag );
-			UeCollision.SetExtentTags( go, volume.BlockZeroExtentTraces, volume.BlockNonZeroExtentTraces );
-			if ( volume.IsToggleable ) go.Tags.Add( "ue2_toggleable_blocker" );
-			var metadata = go.AddComponent<UeBlockingVolume>( false );
-			metadata.ClassName = volume.Actor.ClassName;
-			metadata.Tag = volume.Actor.Tag;
-			metadata.Event = volume.Actor.Event;
-			metadata.Group = volume.Actor.Group;
-			metadata.BlockZeroExtentTraces = volume.BlockZeroExtentTraces;
-			metadata.BlockNonZeroExtentTraces = volume.BlockNonZeroExtentTraces;
-			metadata.ClassBlocker = volume.ClassBlocker;
-			metadata.BlockedClasses = volume.BlockedClasses;
-			metadata.IsToggleable = volume.IsToggleable;
-			metadata.InitiallyColliding = volume.CollisionEnabled;
-			if ( metadata.ClassBlocker )
+				go.IsStatic = !volume.IsToggleable;
+				go.Tags.Add( "ue2_blocking_volume" );
+				go.Tags.Add( volume.Role.Tag );
+				UeCollision.SetExtentTags( go, volume.BlockZeroExtentTraces, volume.BlockNonZeroExtentTraces );
+				if ( volume.IsToggleable ) go.Tags.Add( "ue2_toggleable_blocker" );
+				var metadata = go.AddComponent<UeBlockingVolume>( false );
+				metadata.ClassName = volume.Actor.ClassName;
+				metadata.Tag = volume.Actor.Tag;
+				metadata.Event = volume.Actor.Event;
+				metadata.Group = volume.Actor.Group;
+				metadata.BlockZeroExtentTraces = volume.BlockZeroExtentTraces;
+				metadata.BlockNonZeroExtentTraces = volume.BlockNonZeroExtentTraces;
+				metadata.ClassBlocker = volume.ClassBlocker;
+				metadata.BlockedClasses = volume.BlockedClasses;
+				metadata.IsToggleable = volume.IsToggleable;
+				metadata.InitiallyColliding = volume.CollisionEnabled;
+				if ( metadata.ClassBlocker )
+				{
+					go.Tags.Add( "ue2_class_blocker" );
+					metadata.RuleTag = UeCollision.ClassFilterTag( metadata.BlockedClasses );
+					go.Tags.Add( metadata.RuleTag );
+				}
+				metadata.Enabled = true;
+
+				var model = builder.Create();
+				_generatedModels.Add( model );
+				var collider = go.AddComponent<ModelCollider>( false );
+				collider.Static = !volume.IsToggleable;
+				collider.Model = model;
+				collider.Enabled = volume.CollisionEnabled && (volume.BlockZeroExtentTraces || volume.BlockNonZeroExtentTraces);
+			}
+			catch ( Exception ex )
 			{
-				go.Tags.Add( "ue2_class_blocker" );
-				metadata.RuleTag = UeCollision.ClassFilterTag( metadata.BlockedClasses );
-				go.Tags.Add( metadata.RuleTag );
+				Log.Warning( $"Skipping blocking volume {pkg.PackageName}.{volume.Actor.Name}: {ex.Message}" );
 			}
-			metadata.Enabled = true;
-
-			var model = builder.Create();
-			_generatedModels.Add( model );
-			var collider = go.AddComponent<ModelCollider>( false );
-			collider.Static = !volume.IsToggleable;
-			collider.Model = model;
-			collider.Enabled = volume.CollisionEnabled && (volume.BlockZeroExtentTraces || volume.BlockNonZeroExtentTraces);
 		}
 	}
 
@@ -137,7 +144,7 @@ public sealed partial class MapLoader
 		}
 		catch ( Exception e )
 		{
-			Log.Trace( $"Unable to read {pkg.PackageName}.{volume.Actor.Name} brush: {e.Message}" );
+			Log.Warning( $"Unable to read {pkg.PackageName}.{volume.Actor.Name} brush: {e.Message}" );
 			return null;
 		}
 	}
@@ -158,70 +165,77 @@ public sealed partial class MapLoader
 		var parent = new GameObject( true, "GameplayVolumes" );
 		foreach ( var volume in volumes )
 		{
-			var actor = volume.Actor;
-			var go = PlaceActor( actor, parent );
-			go.IsStatic = true;
-			var component = AddActor<UeVolume>( go, actor );
-			var p = actor.Properties;
-			bool zombie = volume.Role.Type == "ZombieVolume";
-			bool lava = volume.Role.Type == "LavaVolume";
-			component.VolumeType = volume.Role.Type;
-			component.ClosedOrWeldedDoors = volume.ClosedOrWeldedDoors;
-			component.WeldedOnlyDoors = volume.WeldedOnlyDoors;
-			component.Group = actor.Group;
-			component.Url = p.GetString( "URL", "" );
-			component.CanRespawnTime = p.GetFloat( "CanRespawnTime", zombie ? 1.5f : 0f );
-			component.MinDistanceToPlayer = p.GetFloat( "MinDistanceToPlayer", zombie ? 600f : 0f );
-			component.MaxDistanceToPlayer = p.GetFloat( "MaxDistanceToPlayer" );
-			component.DamagePerSec = p.GetFloat( "DamagePerSec", lava ? 40f : 0f );
-			component.IsWater = p.GetBool( "bWaterVolume", actor.ClassName == "WaterVolume" );
-			component.IsPainCausing = p.GetBool( "bPainCausing", lava );
-			component.MassiveZeds = p.GetBool( "bMassiveZeds", zombie );
-			component.LeapingZeds = p.GetBool( "bLeapingZeds", zombie );
-			component.NormalZeds = p.GetBool( "bNormalZeds", zombie );
-			component.RangedZeds = p.GetBool( "bRangedZeds", zombie );
-			component.VolumeIsEnabled = p.GetBool( "bVolumeIsEnabled", true );
-			component.AllowPlainSightSpawns = p.GetBool( "bAllowPlainSightSpawns" );
-			component.ObjectiveModeOnly = p.GetBool( "bObjectiveModeOnly" );
-			go.Tags.Add( volume.Role.Tag );
-
-			var brush = ReadBrush( pkg, volume );
-			if ( brush == null ) continue;
-			if ( volume.Role.Type == "KF_StoryCheckPointVolume" )
+			try
 			{
-				var checkpoint = AddActor<UeStoryCheckpoint>( go, actor );
-				checkpoint.Map = _mapName;
-				checkpoint.StoryMode = _mapName.StartsWith( "KFO-", StringComparison.OrdinalIgnoreCase );
-				checkpoint.ActivateOnTouch = p.GetInt( "CheckPointTriggerType" ) == 0;
-				checkpoint.StartsEnabled = p.GetBool( "bStartEnabled" );
-				checkpoint.SingleActivation = p.GetBool( "bSingleActivationOnly", true );
-				if ( !string.IsNullOrEmpty( actor.Tag ) && checkpointSources.TryGetValue( actor.Tag, out var sources ) )
-					checkpoint.ObjectiveSources = sources.Select( source => new UeCheckpointObjectiveSource
-					{
-						Objective = source.Objective,
-						Stage = source.Stage,
-						InitialWave = source.InitialWave
-					} ).ToList();
-				var invRotation = go.WorldRotation.Inverse;
-				var mainScale = BrushScale( volume.MainScale );
-				var postScale = BrushScale( volume.PostScale );
-				var prePivot = UnrealMath.ToPosition( volume.PrePivot );
-				foreach ( var start in starts )
+				var actor = volume.Actor;
+				var go = PlaceActor( actor, parent );
+				go.IsStatic = true;
+				var component = AddActor<UeVolume>( go, actor );
+				var p = actor.Properties;
+				bool zombie = volume.Role.Type == "ZombieVolume";
+				bool lava = volume.Role.Type == "LavaVolume";
+				component.VolumeType = volume.Role.Type;
+				component.ClosedOrWeldedDoors = volume.ClosedOrWeldedDoors;
+				component.WeldedOnlyDoors = volume.WeldedOnlyDoors;
+				component.Group = actor.Group;
+				component.Url = p.GetString( "URL", "" );
+				component.CanRespawnTime = p.GetFloat( "CanRespawnTime", zombie ? 1.5f : 0f );
+				component.MinDistanceToPlayer = p.GetFloat( "MinDistanceToPlayer", zombie ? 600f : 0f );
+				component.MaxDistanceToPlayer = p.GetFloat( "MaxDistanceToPlayer" );
+				component.DamagePerSec = p.GetFloat( "DamagePerSec", lava ? 40f : 0f );
+				component.IsWater = p.GetBool( "bWaterVolume", actor.ClassName == "WaterVolume" );
+				component.IsPainCausing = p.GetBool( "bPainCausing", lava );
+				component.MassiveZeds = p.GetBool( "bMassiveZeds", zombie );
+				component.LeapingZeds = p.GetBool( "bLeapingZeds", zombie );
+				component.NormalZeds = p.GetBool( "bNormalZeds", zombie );
+				component.RangedZeds = p.GetBool( "bRangedZeds", zombie );
+				component.VolumeIsEnabled = p.GetBool( "bVolumeIsEnabled", true );
+				component.AllowPlainSightSpawns = p.GetBool( "bAllowPlainSightSpawns" );
+				component.ObjectiveModeOnly = p.GetBool( "bObjectiveModeOnly" );
+				go.Tags.Add( volume.Role.Tag );
+
+				var brush = ReadBrush( pkg, volume );
+				if ( brush == null ) continue;
+				if ( volume.Role.Type == "KF_StoryCheckPointVolume" )
 				{
-					var worldOffset = UnrealMath.ToPosition( start.Location ) - go.WorldPosition;
-					var pos = (invRotation * (worldOffset / postScale)) / mainScale + prePivot;
-					if ( BrushContains( brush, pos ) ) checkpoint.PlayerStarts.Add( start.Name );
+					var checkpoint = AddActor<UeStoryCheckpoint>( go, actor );
+					checkpoint.Map = _mapName;
+					checkpoint.StoryMode = _mapName.StartsWith( "KFO-", StringComparison.OrdinalIgnoreCase );
+					checkpoint.ActivateOnTouch = p.GetInt( "CheckPointTriggerType" ) == 0;
+					checkpoint.StartsEnabled = p.GetBool( "bStartEnabled" );
+					checkpoint.SingleActivation = p.GetBool( "bSingleActivationOnly", true );
+					if ( !string.IsNullOrEmpty( actor.Tag ) && checkpointSources.TryGetValue( actor.Tag, out var sources ) )
+						checkpoint.ObjectiveSources = sources.Select( source => new UeCheckpointObjectiveSource
+						{
+							Objective = source.Objective,
+							Stage = source.Stage,
+							InitialWave = source.InitialWave
+						} ).ToList();
+					var invRotation = go.WorldRotation.Inverse;
+					var mainScale = BrushScale( volume.MainScale );
+					var postScale = BrushScale( volume.PostScale );
+					var prePivot = UnrealMath.ToPosition( volume.PrePivot );
+					foreach ( var start in starts )
+					{
+						var worldOffset = UnrealMath.ToPosition( start.Location ) - go.WorldPosition;
+						var pos = (invRotation * (worldOffset / postScale)) / mainScale + prePivot;
+						if ( BrushContains( brush, pos ) ) checkpoint.PlayerStarts.Add( start.Name );
+					}
 				}
+				var builder = Model.Builder.WithName( $"{ModelPrefix}/volumes/{actor.Name.ToLowerInvariant()}" );
+				if ( !AddBrushHulls( builder, brush, volume ) ) continue;
+				var model = builder.Create();
+				_generatedModels.Add( model );
+				var collider = go.AddComponent<ModelCollider>( false );
+				collider.IsTrigger = true;
+				collider.Static = true;
+				collider.Model = model;
+				collider.Enabled = true;
 			}
-			var builder = Model.Builder.WithName( $"{ModelPrefix}/volumes/{actor.Name.ToLowerInvariant()}" );
-			if ( !AddBrushHulls( builder, brush, volume ) ) continue;
-			var model = builder.Create();
-			_generatedModels.Add( model );
-			var collider = go.AddComponent<ModelCollider>( false );
-			collider.IsTrigger = true;
-			collider.Static = true;
-			collider.Model = model;
-			collider.Enabled = true;
+			catch ( Exception ex )
+			{
+				Log.Warning( $"Skipping gameplay volume {pkg.PackageName}.{volume.Actor.Name}: {ex.Message}" );
+			}
 		}
 	}
 
@@ -244,6 +258,8 @@ public sealed partial class MapLoader
 	static bool AddBrushHulls( ModelBuilder builder, UnrealBspModel brush, UnrealBrushVolume volume )
 	{
 		const int MaxBrushHullPlanes = 64;
+		const int MaxBrushHullDepth = 1024;
+		const int MaxBrushHulls = 256;
 
 		var mainScale = BrushScale( volume.MainScale );
 		var postScale = BrushScale( volume.PostScale );
@@ -271,27 +287,50 @@ public sealed partial class MapLoader
 
 		var planes = new List<Plane>();
 		var visited = new HashSet<int>();
+		var stack = new Stack<(int Index, int Stage, bool Pushed)>();
 		int hulls = 0;
-		Visit( 0 );
-		return hulls > 0;
 
-		void Visit( int index )
+		if ( brush.Nodes.Length > 0 && visited.Add( 0 ) )
+			stack.Push( (0, 0, false) );
+
+		while ( stack.Count > 0 && hulls < MaxBrushHulls )
 		{
-			if ( index < 0 || index >= brush.Nodes.Length || !visited.Add( index ) ) return;
-			var node = brush.Nodes[index];
+			var frame = stack.Pop();
+			var node = brush.Nodes[frame.Index];
 			var normal = new Vector3( node.Plane.X, -node.Plane.Y, node.Plane.Z );
 			float distance = node.Plane.W * UnrealMath.UnitScale;
-			bool pushed = TryPushPlane( normal, distance );
-			if ( node.Back >= 0 ) Visit( node.Back );
-			else AddLeaf();
-			if ( pushed ) planes.RemoveAt( planes.Count - 1 );
-			if ( node.Front >= 0 )
+
+			if ( frame.Stage == 0 )
 			{
-				pushed = TryPushPlane( -normal, -distance );
-				Visit( node.Front );
-				if ( pushed ) planes.RemoveAt( planes.Count - 1 );
+				bool pushed = TryPushPlane( normal, distance );
+				stack.Push( (frame.Index, 1, pushed) );
+				if ( node.Back >= 0 )
+				{
+					if ( stack.Count < MaxBrushHullDepth && node.Back < brush.Nodes.Length && visited.Add( node.Back ) )
+						stack.Push( (node.Back, 0, false) );
+				}
+				else
+				{
+					AddLeaf();
+				}
+			}
+			else if ( frame.Stage == 1 )
+			{
+				if ( frame.Pushed ) planes.RemoveAt( planes.Count - 1 );
+				if ( node.Front >= 0 && stack.Count < MaxBrushHullDepth && node.Front < brush.Nodes.Length && visited.Add( node.Front ) )
+				{
+					bool pushed = TryPushPlane( -normal, -distance );
+					stack.Push( (frame.Index, 2, pushed) );
+					stack.Push( (node.Front, 0, false) );
+				}
+			}
+			else
+			{
+				if ( frame.Pushed ) planes.RemoveAt( planes.Count - 1 );
 			}
 		}
+
+		return hulls > 0;
 
 		bool TryPushPlane( Vector3 normal, float distance )
 		{

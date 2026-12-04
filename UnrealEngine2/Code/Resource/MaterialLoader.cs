@@ -206,7 +206,7 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 				|| exp.ClassName.Equals( "TexEnvMap", StringComparison.OrdinalIgnoreCase ) )
 				return;
 
-			if ( exp.ClassName.Equals( "Texture", StringComparison.OrdinalIgnoreCase ) )
+			if ( UnrealEngine2Mount.IsTextureClass( exp.ClassName ) )
 			{
 				var hdr = UnrealTexture.ReadTextureHeader( pkg, exp );
 				if ( hdr.AlphaTexture && !hdr.Masked && !hasExplicitBlend )
@@ -414,23 +414,27 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 			return;
 		}
 
-		if ( exp.ClassName.Equals( "Texture", StringComparison.OrdinalIgnoreCase ) )
+		if ( UnrealEngine2Mount.IsTextureClass( exp.ClassName ) )
 		{
 			var hdr = UnrealTexture.ReadTextureHeader( pkg, exp );
-			state.Diffuse ??= ReadTextureInput( host, pkg, exp, hdr, uv );
-
-			if ( hdr.TwoSided ) state.TwoSided = true;
-			if ( hdr.Masked ) state.AlphaTest = true;
-
-			// Direct bAlphaTexture (when no outer Shader/FinalBlend explicitly specified a blend mode; UE2 keeps ZWrite on)
-			if ( hdr.AlphaTexture && !hdr.Masked && !state.HasExplicitBlendMode )
+			var input = ReadTextureInput( host, pkg, exp, hdr, uv );
+			if ( input != null || exp.ClassName.Equals( "Texture", StringComparison.OrdinalIgnoreCase ) )
 			{
-				state.BlendMode = UnrealBlendMode.AlphaBlend;
-				if ( !state.HasExplicitZWrite )
-					state.ZWrite = true;
-			}
+				state.Diffuse ??= input;
 
-			return;
+				if ( hdr.TwoSided ) state.TwoSided = true;
+				if ( hdr.Masked ) state.AlphaTest = true;
+
+				// Direct bAlphaTexture (when no outer Shader/FinalBlend explicitly specified a blend mode; UE2 keeps ZWrite on)
+				if ( hdr.AlphaTexture && !hdr.Masked && !state.HasExplicitBlendMode )
+				{
+					state.BlendMode = UnrealBlendMode.AlphaBlend;
+					if ( !state.HasExplicitZWrite )
+						state.ZWrite = true;
+				}
+
+				return;
+			}
 		}
 
 		var info = UnrealTexture.ReadMaterial( pkg, exp );
@@ -529,7 +533,7 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 		var next = pkg.ResolveRef( header.AnimNext );
 		while ( !next.IsNull && frames.Count < MaxFlipbookFrames )
 		{
-			if ( !host.TryResolveObject( next.OwnerPackage ?? pkg, next, ".utx", out var framePackage, out var frameExport, expectedClass: "Texture" ) )
+			if ( !host.TryResolveObject( next.OwnerPackage ?? pkg, next, ".utx", out var framePackage, out var frameExport, classPredicate: UnrealEngine2Mount.IsTextureClass ) )
 				break;
 			if ( seen.TryGetValue( (framePackage, frameExport), out int repeated ) )
 			{
@@ -569,8 +573,12 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 			if ( !host.TryResolveObject( owner, nodeRef, ".utx", out var pkg, out var exp, classPredicate: UnrealEngine2Mount.IsMaterialOrTextureClass ) )
 				return null;
 
-			if ( exp.ClassName.Equals( "Texture", StringComparison.OrdinalIgnoreCase ) )
-				return ReadTextureInput( host, pkg, exp, UnrealTexture.ReadTextureHeader( pkg, exp ), uv, space );
+			if ( UnrealEngine2Mount.IsTextureClass( exp.ClassName ) )
+			{
+				var texInput = ReadTextureInput( host, pkg, exp, UnrealTexture.ReadTextureHeader( pkg, exp ), uv, space );
+				if ( texInput != null || exp.ClassName.Equals( "Texture", StringComparison.OrdinalIgnoreCase ) )
+					return texInput;
+			}
 			if ( exp.ClassName.Equals( "Cubemap", StringComparison.OrdinalIgnoreCase ) )
 			{
 				if ( !Graphics.IsAvailable ) return null;

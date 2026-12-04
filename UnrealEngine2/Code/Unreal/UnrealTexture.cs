@@ -220,7 +220,7 @@ public static class UnrealTexture
 					byte uBits = r.ReadByte();
 					byte vBits = r.ReadByte();
 
-					if ( IsPlausibleMip( mipW, mipH, data.Length ) )
+					if ( IsPlausibleMip( hdr.Format, mipW, mipH, data.Length ) )
 					{
 						mips.Add( new UnrealMipmap
 						{
@@ -261,11 +261,50 @@ public static class UnrealTexture
 	// The largest side the engine accepts for a texture.
 	const int MaxMipSide = 16384;
 
-	// A malformed header must not size a decode buffer. DXT1 is the densest format at two pixels per stored byte,
-	// and the allowance above that keeps a truncated mip decodable.
-	static bool IsPlausibleMip( int width, int height, int dataLength )
-		=> dataLength > 0 && width > 0 && height > 0 && width <= MaxMipSide && height <= MaxMipSide
-			&& (long)width * height <= (long)dataLength * 8;
+	// A malformed header must not size a decode buffer. Check the stored byte length per format.
+	public static bool IsPlausibleMip( UnrealTextureFormat format, int width, int height, int dataLength )
+	{
+		if ( dataLength <= 0 || width <= 0 || height <= 0 || width > MaxMipSide || height > MaxMipSide )
+			return false;
+
+		long required = ExpectedMipBytes( format, width, height );
+		return required > 0 && dataLength >= required;
+	}
+
+	internal static long ExpectedMipBytes( UnrealTextureFormat format, int width, int height )
+	{
+		long pixels = (long)width * height;
+		return format switch
+		{
+			UnrealTextureFormat.DXT1 => (long)Math.Max( 1, (width + 3) >> 2 ) * Math.Max( 1, (height + 3) >> 2 ) * 8L,
+			UnrealTextureFormat.DXT3 or UnrealTextureFormat.DXT5 => (long)Math.Max( 1, (width + 3) >> 2 ) * Math.Max( 1, (height + 3) >> 2 ) * 16L,
+			UnrealTextureFormat.RGBA8 => pixels * 4L,
+			UnrealTextureFormat.RGB8 => pixels * 3L,
+			UnrealTextureFormat.RGB16 or UnrealTextureFormat.G16 => pixels * 2L,
+			UnrealTextureFormat.P8 or UnrealTextureFormat.L8 or UnrealTextureFormat.RGBA7 => pixels,
+			_ => pixels
+		};
+	}
+
+	/// <summary>
+	/// Reads fallback material/texture reference for procedural textures (ScriptedTexture, WetTexture, WaveTexture, IceTexture)
+	/// that carry no static mipmap payload.
+	/// </summary>
+	public static UnrealObjectRef ReadProceduralSourceRef( UnrealPackage pkg, UnrealExport export )
+	{
+		var r = pkg.CreateExportReader( export, maxBytes: 4096 );
+		var props = pkg.ReadObjectHeader( r, export );
+		var src = props.Find( "SourceTexture" );
+		if ( src != null && src.IntValue != 0 )
+		{
+			var resolved = pkg.ResolveRef( src.IntValue );
+			if ( !resolved.IsNull ) return resolved;
+		}
+		var fb = props.Find( "FallbackMaterial" );
+		if ( fb != null && fb.IntValue != 0 )
+			return pkg.ResolveRef( fb.IntValue );
+		return default;
+	}
 
 	public static UColor[] ReadPalette( UnrealPackage pkg, UnrealExport export )
 	{
@@ -447,7 +486,8 @@ public static class UnrealTexture
 			};
 		}
 
-		if ( cls.Equals( "TexPanner", StringComparison.OrdinalIgnoreCase ) )
+		if ( cls.Equals( "TexPanner", StringComparison.OrdinalIgnoreCase )
+			|| cls.Equals( "VariableTexPanner", StringComparison.OrdinalIgnoreCase ) )
 		{
 			var dir = props.GetRotator( "PanDirection" );
 			float rate = props.GetFloat( "PanRate", 0.1f );
@@ -488,9 +528,10 @@ public static class UnrealTexture
 			};
 		}
 
-		// TexCoordSource, OpacityModifier, MaterialSwitch, MaterialSequence, FadeColor, etc.
+		// TexCoordSource, OpacityModifier, MaterialSwitch, MaterialSequence, FadeColor, procedural textures, etc.
 		var inner = RefOf( "Material" );
 		if ( inner.IsNull ) inner = RefOf( "Diffuse" );
+		if ( inner.IsNull ) inner = RefOf( "SourceTexture" );
 		bool materialSwitch = cls.Equals( "MaterialSwitch", StringComparison.OrdinalIgnoreCase );
 		if ( inner.IsNull || materialSwitch )
 		{
@@ -546,7 +587,7 @@ public static class UnrealTexture
 	/// </summary>
 	public static byte[] DecodeToRgba8( UnrealTextureData tex, UnrealMipmap mip )
 	{
-		if ( !IsPlausibleMip( mip.Width, mip.Height, mip.Data?.Length ?? 0 ) )
+		if ( !IsPlausibleMip( tex.Format, mip.Width, mip.Height, mip.Data?.Length ?? 0 ) )
 			return null;
 
 		int pixelCount = mip.Width * mip.Height;

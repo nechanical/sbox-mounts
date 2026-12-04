@@ -3,9 +3,9 @@ using UnrealEngine2.Unreal;
 namespace UnrealEngine2;
 
 /// <summary>
-/// Loads Unreal Engine 2 maps (Killing Floor 1 .rom) into s&box Scenes:
+/// Loads Unreal Engine 2 maps (Killing Floor 1 .rom) into s&amp;box Scenes:
 /// world BSP geometry (with separate render/collision visibility), multi-layer TerrainInfo
-/// (serialized vertices, visibility holes, edge-turn diagonals), StaticMeshActors & Movers
+/// (serialized vertices, visibility holes, edge-turn diagonals), StaticMeshActors &amp; Movers
 /// (doors/glass, PrePivot, DrawScale, negative-scale collision, map-local Skins), BlockingVolumes,
 /// SkyZoneInfo 3D skyboxes, Lights, ZoneInfo Distance Fog, and PlayerStarts.
 /// </summary>
@@ -14,6 +14,7 @@ public sealed partial class MapLoader : SceneLoader<UnrealEngine2Mount>
 	readonly string _relPath;
 	readonly string _mapName;
 	readonly bool _skybox;
+	string _title;
 
 	// SceneLoader serializes the scene and destroys temporary GameObjects; keep strong references
 	// to all generated Models, Materials and Textures until OnSceneUnloaded so they are never GC'd while the scene is active.
@@ -33,16 +34,43 @@ public sealed partial class MapLoader : SceneLoader<UnrealEngine2Mount>
 		Flags = Flags.WithFlag( ResourceFlags.DeveloperOnly, devOnly );
 	}
 
+	public override string Title => _title ??= ReadTitle();
+
+	string ReadTitle()
+	{
+		if ( _skybox || Host == null ) return _mapName;
+		try
+		{
+			var pkg = Host.ReadPackageHeaderUncached( _relPath, _mapName );
+			return UnrealLevel.ReadMapTitle( pkg ) ?? _mapName;
+		}
+		catch ( Exception ex )
+		{
+			Log.Warning( $"Failed reading title for {_mapName}: {ex.Message}" );
+			return _mapName;
+		}
+	}
+
 	protected override void BuildScene()
 	{
 		_generatedModels.Clear();
 		_generatedMaterials.Clear();
 		_generatedTextures.Clear();
 
-		var pkg = Host.LoadPackageFull( _relPath, _mapName );
-		var level = UnrealLevel.Read( pkg, Host.Actors, null, type =>
-			Host.TryResolveObject( pkg, type, ".u", out var owner, out var cls, expectedClass: "Class" )
-				? owner.ResolveRef( cls.Index + 1 ) : default );
+		UnrealPackage pkg;
+		UnrealLevelData level;
+		if ( _skybox && Host.TryTakePendingSkyboxLevel( _mapName, out var cachedPkg, out var cachedLevel ) )
+		{
+			pkg = cachedPkg;
+			level = cachedLevel;
+		}
+		else
+		{
+			pkg = Host.LoadPackageFull( _relPath, _mapName );
+			level = UnrealLevel.Read( pkg, Host.Actors, null, type =>
+				Host.TryResolveObject( pkg, type, ".u", out var owner, out var cls, expectedClass: "Class" )
+					? owner.ResolveRef( cls.Index + 1 ) : default );
+		}
 
 		if ( _skybox )
 		{
@@ -71,7 +99,7 @@ public sealed partial class MapLoader : SceneLoader<UnrealEngine2Mount>
 		BuildSpawnPoints( level.PlayerStarts );
 		BuildAmbientSounds( pkg, level.AmbientSounds, level.SkyZone );
 		BuildFog( level.WorldBsp, level.ZoneFogs );
-		BuildSkybox3D( level.SkyZone, level.PlayerStarts );
+		BuildSkybox3D( pkg, level );
 	}
 
 	protected override Texture GetThumbnail()
@@ -81,7 +109,7 @@ public sealed partial class MapLoader : SceneLoader<UnrealEngine2Mount>
 
 		try
 		{
-			var pkg = Host.LoadPackageByPath( _relPath, _mapName );
+			var pkg = Host.ReadPackageHeaderUncached( _relPath, _mapName );
 			var shotRef = UnrealLevel.ReadScreenshotRef( pkg );
 			// SceneLoader destroys the returned texture when the scene unloads.
 			return FindTexture( pkg, shotRef, 0 ) is { } image
@@ -90,7 +118,7 @@ public sealed partial class MapLoader : SceneLoader<UnrealEngine2Mount>
 		}
 		catch ( Exception ex )
 		{
-			Log.Trace( $"Skipping thumbnail for {_mapName}: {ex.Message}" );
+			Log.Warning( $"Skipping thumbnail for {_mapName}: {ex.Message}" );
 			return null;
 		}
 
@@ -98,7 +126,7 @@ public sealed partial class MapLoader : SceneLoader<UnrealEngine2Mount>
 		{
 			if ( depth > 8 || reference.IsNull || !Host.TryResolveObject( owner, reference, ".utx",
 				out var package, out var export, classPredicate: UnrealEngine2Mount.IsMaterialOrTextureClass ) ) return null;
-			if ( export.ClassName.Equals( "Texture", StringComparison.OrdinalIgnoreCase ) ) return (package, export);
+			if ( UnrealEngine2Mount.IsTextureClass( export.ClassName ) ) return (package, export);
 
 			var material = UnrealTexture.ReadMaterial( package, export );
 			return FindTexture( package, material.DiffuseRef, depth + 1 )

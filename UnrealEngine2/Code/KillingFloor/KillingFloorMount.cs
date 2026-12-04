@@ -37,19 +37,11 @@ public sealed class KillingFloorMount : UnrealEngine2Mount
 		.AddVolume( "KFSPZombieKillVolume", "kf_kill_volume", type: "KillVolume" )
 		.AddVolume( "KF_StoryCheckPointVolume", "kf_story_checkpoint" );
 
-	// KFChar's Zombie*Mix classes and KFMod's decorations explicitly call LinkSkelAnim.
-	// Use fully qualified mesh identities so other packages with the same short names keep their own animations.
+	// KFMod's decorations explicitly call LinkSkelAnim on meshes whose default animation differs.
+	// Note: KFChar's Zombie*Mix classes belong to the Scramble Mode mutator (KFMutCrazy) and intentionally
+	// pair each specimen mesh with another specimen's animation set, so they are excluded from stock meshes.
 	static readonly Dictionary<string, string> LinkedAnimations = new( StringComparer.OrdinalIgnoreCase )
 	{
-		["KF_Freaks_Trip.Stalker_Freak"] = "KF_Freaks_Trip.Clot_anim",
-		["KF_Freaks_Trip.FleshPound_Freak"] = "KF_Freaks_Trip.Bloat_anim",
-		["KF_Freaks_Trip.CLOT_Freak"] = "KF_Freaks_Trip.Patriarch_Anim",
-		["KF_Freaks_Trip.Siren_Freak"] = "KF_Freaks_Trip.Crawler_Anim",
-		["KF_Freaks_Trip.GoreFast_Freak"] = "KF_Freaks_Trip.FleshPound_anim",
-		["KF_Freaks_Trip.Scrake_Freak"] = "KF_Freaks_Trip.GoreFast_Anim",
-		["KF_Freaks_Trip.Crawler_Freak"] = "KF_Freaks_Trip.Scrake_Anim",
-		["KF_Freaks_Trip.Patriarch_Freak"] = "KF_Freaks_Trip.Siren_Anim",
-		["KF_Freaks_Trip.Bloat_Freak"] = "KF_Freaks_Trip.Stalker_Anim",
 		["KFMapObjects.Drapes"] = "KFMapObjects.Drapes",
 		["KFMapObjects.Trader_Cam"] = "KFMapObjects.camera_rotation"
 	};

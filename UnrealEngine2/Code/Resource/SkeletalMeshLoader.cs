@@ -55,10 +55,48 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 		return BuildModel( Host, pkg, exp, Path ) ?? Model.Error;
 	}
 
-	public static Model BuildModel( UnrealEngine2Mount host, UnrealPackage pkg, UnrealExport export, string modelName,
-		UnrealObjectRef[] skinOverrides = null, UnrealPackage skinOwnerPkg = null )
+	protected override async Task<object> LoadAsync()
 	{
-		var skm = UnrealSkeletalMesh.ReadMesh( pkg, export );
+		var (pkg, exp, skm, pinnedAnims) = await Task.Run( () =>
+		{
+			var p = Host.LoadPackageByPath( packageRelPath, packageName );
+			var e = p.FindExport( exportPath, expectedClass: "SkeletalMesh" );
+			if ( e == null ) return (p, (UnrealExport)null, (UnrealSkeletalMeshData)null, (List<UnrealMeshAnimationData>)null);
+
+			var parsed = UnrealSkeletalMesh.ReadMesh( p, e );
+			// Pre-parse animation track data on the worker thread and keep strong references
+			// until BuildModel consumes them on the main thread.
+			var anims = new List<UnrealMeshAnimationData>();
+			if ( parsed.RefSkeleton.Length > 0 )
+			{
+				if ( Host.TryResolveObject( p, parsed.DefaultAnim, ".ukx", out var animOwner, out var animExp, expectedClass: "MeshAnimation" ) )
+				{
+					try { anims.Add( Host.GetAnimationData( animOwner, animExp ) ); }
+					catch ( Exception ex ) when ( ex is IOException or InvalidDataException ) { }
+				}
+				var bones = new Dictionary<string, int>( StringComparer.OrdinalIgnoreCase );
+				for ( int i = 0; i < parsed.RefSkeleton.Length; i++ ) bones.TryAdd( parsed.RefSkeleton[i].Name, i );
+				foreach ( var sec in Host.GetSecondaryAnimations( p, e, parsed, bones ) )
+				{
+					try { anims.Add( Host.GetAnimationData( sec.OwnerPackage, sec.LocalExport ) ); }
+					catch ( Exception ex ) when ( ex is IOException or InvalidDataException ) { }
+				}
+			}
+			return (p, e, parsed, anims);
+		} );
+
+		await GameTask.MainThread();
+		if ( !Host.IsMounted || !ReferenceEquals( Host.GetByPath( Path ), this ) || exp == null || skm == null ) return Model.Error;
+
+		var model = BuildModel( Host, pkg, exp, Path, preloaded: skm ) ?? Model.Error;
+		GC.KeepAlive( pinnedAnims );
+		return model;
+	}
+
+	public static Model BuildModel( UnrealEngine2Mount host, UnrealPackage pkg, UnrealExport export, string modelName,
+		UnrealObjectRef[] skinOverrides = null, UnrealPackage skinOwnerPkg = null, UnrealSkeletalMeshData preloaded = null )
+	{
+		var skm = preloaded ?? UnrealSkeletalMesh.ReadMesh( pkg, export );
 		if ( skm.Points.Length == 0 || skm.Wedges.Length == 0 || skm.Faces.Length == 0 )
 			return null;
 
@@ -233,7 +271,7 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 				materialOwner = matRef.OwnerPackage ?? skinOwnerPkg ?? pkg;
 			}
 			var passes = host.GetOrCreateMaterialPasses( materialOwner, matRef );
-			var mat = passes?.Primary ?? Material.Create( "ue2_skel_fallback", "shaders/ue2.shader" );
+			var mat = passes?.Primary ?? host.GetFallbackMaterial();
 			if ( skinning != null ) mat = skinning.Apply( mat );
 
 			var localVerts = new List<UeSkinnedVertex>();
@@ -651,7 +689,7 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 			}
 			catch ( Exception ex ) when ( ex is IOException or InvalidDataException )
 			{
-				Log.Trace( $"Could not read animation {animPkg.PackageName}.{animExp.FullName}: {ex.Message}" );
+				Log.Warning( $"Could not read animation {animPkg.PackageName}.{animExp.FullName}: {ex.Message}" );
 				return;
 			}
 			int numMeshBones = bones.Length;

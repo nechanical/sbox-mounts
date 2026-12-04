@@ -4,12 +4,12 @@ namespace UnrealEngine2;
 
 /// <summary>
 /// Coordinate, rotation, and color conversions between Unreal Engine 2 (left-handed, Z-up, X-forward, Y-right)
-/// and s&box / Source 2 (right-handed, Z-up, X-forward, Y-left).
+/// and s&amp;box / Source 2 (right-handed, Z-up, X-forward, Y-left).
 /// </summary>
 public static class UnrealMath
 {
 	/// <summary>
-	/// UE2 (UT2004 / KF1) uses ~16 UU/ft (player ~92 UU tall); s&box uses 12 units/ft (player 72 units tall).
+	/// UE2 (UT2004 / KF1) uses ~16 UU/ft (player ~92 UU tall); s&amp;box uses 12 units/ft (player 72 units tall).
 	/// </summary>
 	public const float UnitScale = 0.75f;
 
@@ -26,7 +26,7 @@ public static class UnrealMath
 		=> new( v.X, v.Y, v.Z );
 
 	/// <summary>
-	/// Converts a UE2 FRotator (Pitch, Yaw, Roll in 0..65535) to an s&box Rotation by mirroring Y.
+	/// Converts a UE2 FRotator (Pitch, Yaw, Roll in 0..65535) to an s&amp;box Rotation by mirroring Y.
 	/// </summary>
 	public static Rotation ToRotation( URotator r )
 	{
@@ -54,7 +54,7 @@ public static class UnrealMath
 	}
 
 	/// <summary>
-	/// Converts a UE2 FQuat into an s&box Rotation by conjugating with Y-mirror S = diag(1, -1, 1).
+	/// Converts a UE2 FQuat into an s&amp;box Rotation by conjugating with Y-mirror S = diag(1, -1, 1).
 	/// </summary>
 	public static Rotation ToRotation( UQuat q )
 	{
@@ -63,28 +63,39 @@ public static class UnrealMath
 	}
 
 	/// <summary>
-	/// Converts UE2 HSV light color (Hue 0..255, Saturation 0..255 where 255 = white/desaturated in UE2!) to linear RGB Color.
+	/// Converts UE2 HSV light color (Hue 0..255, Saturation 0..255 where 255 = white/desaturated in UE2)
+	/// using Unreal's three-segment 85-step linear RGB hue ramp (FGetHSV).
 	/// </summary>
 	public static Color FromUnrealHsv( byte hue, byte saturation, byte value = 255 )
 	{
-		float h = (hue / 255f) * 360f;
-		// Note: In Unreal Engine 1/2, LightSaturation=0 is fully saturated and LightSaturation=255 is white!
-		float s = 1f - (saturation / 255f);
-		float v = value / 255f;
-
-		float c = v * s;
-		float x = c * (1f - MathF.Abs( (h / 60f) % 2f - 1f ));
-		float m = v - c;
-
 		float r, g, b;
-		if ( h < 60f ) { r = c; g = x; b = 0f; }
-		else if ( h < 120f ) { r = x; g = c; b = 0f; }
-		else if ( h < 180f ) { r = 0f; g = c; b = x; }
-		else if ( h < 240f ) { r = 0f; g = x; b = c; }
-		else if ( h < 300f ) { r = x; g = 0f; b = c; }
-		else { r = c; g = 0f; b = x; }
+		if ( hue < 86 )
+		{
+			r = (85 - hue) / 85f;
+			g = hue / 85f;
+			b = 0f;
+		}
+		else if ( hue < 171 )
+		{
+			r = 0f;
+			g = (170 - hue) / 85f;
+			b = (hue - 85) / 85f;
+		}
+		else
+		{
+			r = (hue - 170) / 85f;
+			g = 0f;
+			b = (255 - hue) / 85f;
+		}
 
-		return new Color( r + m, g + m, b + m, 1f );
+		// In Unreal Engine 1/2, LightSaturation=0 is fully saturated and LightSaturation=255 is white.
+		float sat = saturation / 255f;
+		r += (1f - r) * sat;
+		g += (1f - g) * sat;
+		b += (1f - b) * sat;
+
+		float v = value / 255f;
+		return new Color( r * v, g * v, b * v, 1f );
 	}
 
 	public static Color FromUnrealColor( UColor c )

@@ -5,7 +5,7 @@ namespace UnrealEngine2;
 
 /// <summary>
 /// Base mount for Unreal Engine 2 / 2.5 games (.utx, .uax, .usx, .ukx, .rom, .ogg).
-/// Indexes package headers lazily and reads export byte ranges on demand so large packages
+/// Indexes package headers at mount time and reads export byte ranges on demand so large packages
 /// are never pinned in memory.
 /// </summary>
 public abstract class UnrealEngine2Mount : BaseGameMount
@@ -46,6 +46,8 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 	readonly ConcurrentDictionary<string, ResourceBuild<Material>> _materialCache = new( StringComparer.OrdinalIgnoreCase );
 	readonly ConcurrentDictionary<string, ResourceBuild<MaterialPasses>> _materialPassesCache = new( StringComparer.OrdinalIgnoreCase );
 	readonly ConcurrentDictionary<string, ResourceBuild<SoundFile>> _soundCache = new( StringComparer.OrdinalIgnoreCase );
+	readonly ConcurrentDictionary<string, (UnrealPackage Package, UnrealLevelData Level)> _pendingSkyboxLevels = new( StringComparer.OrdinalIgnoreCase );
+	Material _fallbackMaterial;
 
 	// Runtime lookup for map-embedded procedural textures (e.g. CandleFlame inside a .rom)
 	readonly Dictionary<string, Texture> _ownedTextures = new( StringComparer.OrdinalIgnoreCase );
@@ -96,6 +98,8 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		_materialCache.Clear();
 		_materialPassesCache.Clear();
 		_soundCache.Clear();
+		_pendingSkyboxLevels.Clear();
+		_fallbackMaterial = null;
 		_soundGroups.Clear();
 		_textureSizeCache.Clear();
 		_packageFiles.Clear();
@@ -132,7 +136,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			{
 				if ( exp.SerialSize <= 0 ) continue;
 
-				if ( exp.ClassName.Equals( "Texture", StringComparison.OrdinalIgnoreCase ) )
+				if ( IsTextureClass( exp.ClassName ) )
 				{
 					string vPath = MakeResourcePath( "textures", pkg.PackageName, exp.FullName, ".utx" );
 					if ( registered.Add( vPath ) )
@@ -166,7 +170,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			foreach ( var exp in pkg.Exports )
 			{
 				if ( exp.SerialSize <= 0 ) continue;
-				if ( !exp.ClassName.Equals( "Sound", StringComparison.OrdinalIgnoreCase ) ) continue;
+				if ( !IsSoundExportClass( exp.ClassName ) ) continue;
 
 				RegisterSounds( context, registered, relPath, pkg, exp, embedded: false );
 			}
@@ -243,7 +247,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		// A SoundEvent in a serialized map must be able to reopen map-local samples by name.
 		foreach ( var (relPath, pkg) in EnumeratePackages( "Maps", $"*{MapExtension}", cacheHeaders: false ) )
 			foreach ( var exp in pkg.Exports )
-				if ( exp.ClassName.Equals( "Sound", StringComparison.OrdinalIgnoreCase ) && exp.SerialSize > 0 )
+				if ( IsSoundExportClass( exp.ClassName ) && exp.SerialSize > 0 )
 					RegisterSounds( context, registered, relPath, pkg, exp, embedded: true );
 
 
@@ -299,7 +303,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			catch ( Exception ex )
 			{
 				// An unreadable or non-UE2 file must not stop the rest of the game from mounting.
-				Log.Trace( $"Skipping {relPath}: {ex.Message}" );
+				Log.Warning( $"Skipping {relPath}: {ex.Message}" );
 			}
 
 			if ( pkg != null )
@@ -343,6 +347,38 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 	/// <summary>Loads a package into memory for a traversal without adding it to the header cache.</summary>
 	public UnrealPackage LoadPackageFull( string relPath, string packageName )
 		=> UnrealPackage.Read( packageName, ReadFileBytes( relPath ), relPath );
+
+	/// <summary>Reads a package header with on-demand export range reads without caching it for the session.</summary>
+	internal UnrealPackage ReadPackageHeaderUncached( string relPath, string packageName )
+		=> ReadPackageHeader( relPath, packageName );
+
+	internal void SetPendingSkyboxLevel( string mapName, UnrealPackage pkg, UnrealLevelData level )
+		=> _pendingSkyboxLevels[mapName] = (pkg, level);
+
+	internal void ClearPendingSkyboxLevel( string mapName )
+		=> _pendingSkyboxLevels.TryRemove( mapName, out _ );
+
+	internal bool TryTakePendingSkyboxLevel( string mapName, out UnrealPackage pkg, out UnrealLevelData level )
+	{
+		if ( _pendingSkyboxLevels.TryGetValue( mapName, out var cached ) )
+		{
+			pkg = cached.Package;
+			level = cached.Level;
+			return true;
+		}
+		pkg = null;
+		level = null;
+		return false;
+	}
+
+	internal Material GetFallbackMaterial()
+	{
+		ThreadSafe.AssertIsMainThread();
+		if ( _fallbackMaterial != null && !_fallbackMaterial.IsError )
+			return _fallbackMaterial;
+		_fallbackMaterial = Material.Create( $"ue2_fallback/{Ident}", "shaders/ue2.shader" );
+		return _fallbackMaterial;
+	}
 
 	UnrealPackage ReadPackageHeader( string relPath, string packageName )
 	{
@@ -404,7 +440,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 				}
 				catch ( Exception ex )
 				{
-					Log.Trace( $"Failed resolving {objRef.PackageName}.{objRef.ObjectPath} in {p}: {ex.Message}" );
+					Log.Warning( $"Failed resolving {objRef.PackageName}.{objRef.ObjectPath} in {p}: {ex.Message}" );
 				}
 			}
 		}
@@ -509,7 +545,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 	public Texture GetOrCreateTexture( UnrealPackage contextPkg, UnrealObjectRef texRef, out string textureKey )
 	{
 		textureKey = null;
-		if ( !TryResolveObject( contextPkg, texRef, ".utx", out var pkg, out var exp, expectedClass: "Texture" ) )
+		if ( !TryResolveObject( contextPkg, texRef, ".utx", out var pkg, out var exp, classPredicate: IsTextureClass ) )
 			return null;
 
 		string keyOut = $"ue2tex/{Ident}/{pkg.RelativePath ?? pkg.PackageName}/{exp.FullName}".ToLowerInvariant();
@@ -517,7 +553,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			keyOut = mountPath;
 		textureKey = keyOut;
 
-		return GetOrBuildNamedTexture( ResourceKey( pkg, exp ), keyOut, () => TextureLoader.BuildTexture( pkg, exp, keyOut ),
+		return GetOrBuildNamedTexture( ResourceKey( pkg, exp ), keyOut, () => TextureLoader.BuildTexture( this, pkg, exp, keyOut ),
 			loadMounted: keyOut.StartsWith( "mount://", StringComparison.OrdinalIgnoreCase ) );
 	}
 
@@ -536,7 +572,16 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		if ( _textureSizeCache.TryGetValue( key, out var cached ) )
 			return cached;
 
-		var dims = ResolveTextureSize( owner, matRef, 0 );
+		(float W, float H) dims;
+		try
+		{
+			dims = ResolveTextureSize( owner, matRef, 0 );
+		}
+		catch ( Exception ex )
+		{
+			Log.Warning( $"Failed reading texture dimensions for {matRef.PackageName}.{matRef.ObjectPath}: {ex.Message}" );
+			dims = (256f, 256f);
+		}
 		_textureSizeCache[key] = dims;
 		return dims;
 	}
@@ -550,10 +595,13 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		if ( !TryResolveObject( owner, nodeRef, ".utx", out var pkg, out var exp, classPredicate: IsMaterialOrTextureClass ) )
 			return (256f, 256f);
 
-		if ( exp.ClassName.Equals( "Texture", StringComparison.OrdinalIgnoreCase ) )
+		if ( IsTextureClass( exp.ClassName ) )
 		{
 			var hdr = UnrealTexture.ReadTextureHeader( pkg, exp );
-			return (hdr.Width > 0 ? hdr.Width : 256f, hdr.Height > 0 ? hdr.Height : 256f);
+			if ( hdr.Width > 0 && hdr.Height > 0 )
+				return (hdr.Width, hdr.Height);
+			if ( exp.ClassName.Equals( "Texture", StringComparison.OrdinalIgnoreCase ) )
+				return (hdr.Width > 0 ? hdr.Width : 256f, hdr.Height > 0 ? hdr.Height : 256f);
 		}
 
 		var info = UnrealTexture.ReadMaterial( pkg, exp );
@@ -616,7 +664,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		mountPath = null;
 		if ( sndRef.IsNull ) return false;
 
-		if ( sndRef.LocalExport is { } exp && exp.ClassName.Equals( "Sound", StringComparison.OrdinalIgnoreCase )
+		if ( sndRef.LocalExport is { } exp && IsSoundExportClass( exp.ClassName )
 			&& sndRef.OwnerPackage is { } owner
 			&& IsRegisteredPackage( owner, "Maps", MapExtension ) )
 		{
@@ -633,7 +681,10 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		return false;
 	}
 
-	static bool IsSoundClass( string cls ) => string.Equals( cls, "Sound", StringComparison.OrdinalIgnoreCase )
+	public static bool IsSoundExportClass( string cls ) => string.Equals( cls, "Sound", StringComparison.OrdinalIgnoreCase )
+		|| string.Equals( cls, "ProceduralSound", StringComparison.OrdinalIgnoreCase );
+
+	static bool IsSoundClass( string cls ) => IsSoundExportClass( cls )
 		|| string.Equals( cls, "SoundGroup", StringComparison.OrdinalIgnoreCase );
 
 	public SoundFile GetOrCreateSound( UnrealPackage contextPkg, UnrealObjectRef sndRef, bool loop, int depth = 0 )
@@ -649,6 +700,14 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 				if ( sound != null ) return sound;
 			}
 			return null;
+		}
+
+		if ( exp.ClassName.Equals( "ProceduralSound", StringComparison.OrdinalIgnoreCase ) )
+		{
+			var direct = GetOrCreateSound( pkg, exp, loop );
+			if ( direct != null ) return direct;
+			var baseRef = UnrealSound.ReadBaseSoundRef( pkg, exp );
+			return !baseRef.IsNull ? GetOrCreateSound( pkg, baseRef, loop, depth + 1 ) : null;
 		}
 
 		return GetOrCreateSound( pkg, exp, loop );
@@ -677,9 +736,11 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 
 		List<(SoundFile Sample, double Weight)> Collect( UnrealPackage package, UnrealExport export, int depth )
 		{
-			if ( export.ClassName.Equals( "Sound", StringComparison.OrdinalIgnoreCase ) )
+			if ( IsSoundExportClass( export.ClassName ) )
 			{
-				var sample = GetOrCreateSound( package, export, true );
+				var sample = export.ClassName.Equals( "ProceduralSound", StringComparison.OrdinalIgnoreCase )
+					? GetOrCreateSound( package, package.ResolveRef( export.Index + 1 ), true, depth )
+					: GetOrCreateSound( package, export, true );
 				return sample != null && !sample.IsError ? [(sample, 1d)] : [];
 			}
 
@@ -751,8 +812,12 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		if ( !TryResolveObject( owner, nodeRef, ".utx", out var pkg, out var exp, classPredicate: IsMaterialOrTextureClass ) )
 			return null;
 
-		if ( exp.ClassName.Equals( "Texture", StringComparison.OrdinalIgnoreCase ) )
-			return GetOrCreateTexture( pkg, pkg.ResolveRef( exp.Index + 1 ) );
+		if ( IsTextureClass( exp.ClassName ) )
+		{
+			var direct = GetOrCreateTexture( pkg, pkg.ResolveRef( exp.Index + 1 ) );
+			if ( direct != null || exp.ClassName.Equals( "Texture", StringComparison.OrdinalIgnoreCase ) )
+				return direct;
+		}
 
 		var info = UnrealTexture.ReadMaterial( pkg, exp );
 		if ( !info.DiffuseRef.IsNull )
@@ -857,7 +922,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			}
 			catch ( Exception ex ) when ( ex is IOException or InvalidDataException )
 			{
-				Log.Trace( $"Could not read animation skeleton {key}: {ex.Message}" );
+				Log.Warning( $"Could not read animation skeleton {key}: {ex.Message}" );
 				continue;
 			}
 			if ( rig.Names.Length == 0 || !byName.TryGetValue( rig.Names[0], out int root ) || root != 0 ) continue;
@@ -876,17 +941,27 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		}
 	}
 
-	public static bool IsMaterialClass( string className ) => className switch
+	static readonly HashSet<string> TextureClasses = new( StringComparer.OrdinalIgnoreCase )
 	{
-		"Shader" or "FinalBlend" or "Combiner" or "TexPanner" or "TexRotator" or "TexScaler"
-			or "TexOscillator" or "TexEnvMap" or "TexCoordSource" or "TexMatrix"
-			or "ColorModifier" or "ConstantColor" or "FadeColor" or "OpacityModifier"
-			or "MaterialSwitch" or "MaterialSequence" or "Cubemap" => true,
-		_ => false
+		"Texture", "FireTexture", "WetTexture", "WaveTexture", "IceTexture", "FractalTexture", "ScriptedTexture"
 	};
 
+	static readonly HashSet<string> MaterialClasses = new( StringComparer.OrdinalIgnoreCase )
+	{
+		"Shader", "FinalBlend", "Combiner", "TexPanner", "VariableTexPanner", "TexRotator", "TexScaler",
+		"TexOscillator", "TexEnvMap", "TexCoordSource", "TexMatrix",
+		"ColorModifier", "ConstantColor", "FadeColor", "OpacityModifier",
+		"MaterialSwitch", "MaterialSequence", "Cubemap"
+	};
+
+	public static bool IsTextureClass( string className )
+		=> !string.IsNullOrEmpty( className ) && TextureClasses.Contains( className );
+
+	public static bool IsMaterialClass( string className )
+		=> !string.IsNullOrEmpty( className ) && MaterialClasses.Contains( className );
+
 	public static bool IsMaterialOrTextureClass( string className )
-		=> string.Equals( className, "Texture", StringComparison.OrdinalIgnoreCase ) || IsMaterialClass( className );
+		=> IsTextureClass( className ) || IsMaterialClass( className );
 
 	static string MakeResourcePath( string root, string packageName, string objectFullName, string ext )
 	{
