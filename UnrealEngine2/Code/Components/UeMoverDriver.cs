@@ -18,6 +18,7 @@ public sealed partial class UeMover
 
 	protected override void OnStart()
 	{
+		if ( !AutoDrive ) return;
 		_currentKey = HomeKey;
 		_targetKey = _currentKey;
 		_moving = false;
