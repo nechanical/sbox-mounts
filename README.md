@@ -73,6 +73,12 @@ Games are ordered within each engine by the share of applicable features support
 | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | [DOOM + DOOM II](https://store.steampowered.com/app/2280) | `doom` | ✅ | ❌ | ❌ | ➖ | ✅ | ✅ | ✅ |
 
+### Unreal Engine 2
+
+| Game | Ident | Maps | NPCs | Weapons | Models | Anims | Sounds | Materials |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| [Killing Floor](https://store.steampowered.com/app/1250) | `kf1` | ✅ | ❌ | ❌ | ✅ | ✅ | ✅ | ✅ |
+
 ### Serious Engine 3
 
 | Game | Ident | Maps | NPCs | Weapons | Models | Anims | Sounds | Materials |
