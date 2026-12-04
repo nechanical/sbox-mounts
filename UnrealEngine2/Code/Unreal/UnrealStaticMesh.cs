@@ -78,11 +78,11 @@ public static class UnrealStaticMesh
 		}
 		_ = r.ReadInt32(); // Revision
 
-		// FRawColorStream ColorStream (4 bytes each)
+		// FRawColorStream ColorStream (4 bytes each, serialized via FColor operator<< in RGBA order)
 		int colorCount = r.ReadCheckedCount( 4, 500_000 );
 		var colors = new UColor[colorCount];
 		for ( int i = 0; i < colorCount; i++ )
-			colors[i] = r.ReadColor();
+			colors[i] = r.ReadRgbaColor();
 		_ = r.ReadInt32(); // Revision
 
 		// FRawColorStream AlphaStream (4 bytes each)

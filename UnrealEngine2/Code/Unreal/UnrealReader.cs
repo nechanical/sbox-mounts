@@ -225,6 +225,20 @@ public sealed class UnrealReader
 	public UQuat ReadQuat() => new( ReadFloat(), ReadFloat(), ReadFloat(), ReadFloat() );
 	public URotator ReadRotator() => new( ReadInt32(), ReadInt32(), ReadInt32() );
 	public UColor ReadColor() => new( ReadByte(), ReadByte(), ReadByte(), ReadByte() );
+
+	/// <summary>
+	/// Reads a C++ FColor serialized via operator&lt;&lt; (R, G, B, A order) as used by TArray&lt;FColor&gt;
+	/// and FRawColorStream (UPalette, UStaticMesh, UStaticMeshInstance, ATerrainInfo).
+	/// Tagged StructProperty Color fields serialize UnrealScript declaration order (B, G, R, A) via <see cref="ReadColor"/>.
+	/// </summary>
+	public UColor ReadRgbaColor()
+	{
+		byte r = ReadByte();
+		byte g = ReadByte();
+		byte b = ReadByte();
+		byte a = ReadByte();
+		return new UColor( b, g, r, a );
+	}
 	public UBox ReadBox() => new( ReadVec3(), ReadVec3(), ReadByte() );
 	public USphere ReadSphere() => new( ReadVec3(), ReadFloat() );
 	public UPlane ReadPlane() => new( ReadFloat(), ReadFloat(), ReadFloat(), ReadFloat() );

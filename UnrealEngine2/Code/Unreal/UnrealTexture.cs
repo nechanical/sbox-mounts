@@ -279,13 +279,7 @@ public static class UnrealTexture
 
 		var colors = new UColor[count];
 		for ( int i = 0; i < count; i++ )
-		{
-			byte cr = r.ReadByte();
-			byte cg = r.ReadByte();
-			byte cb = r.ReadByte();
-			byte ca = r.ReadByte();
-			colors[i] = new UColor( cb, cg, cr, ca );
-		}
+			colors[i] = r.ReadRgbaColor();
 		return colors;
 	}
 

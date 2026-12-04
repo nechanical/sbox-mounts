@@ -1106,7 +1106,7 @@ public static class UnrealLevel
 			if ( count <= 0 ) return Array.Empty<UColor>();
 			var colors = new UColor[count];
 			for ( int i = 0; i < count; i++ )
-				colors[i] = r.ReadColor();
+				colors[i] = r.ReadRgbaColor();
 			return colors;
 		}
 		catch ( Exception ex )
@@ -1314,7 +1314,7 @@ public static class UnrealLevel
 								{
 									vertexColors = new UColor[vcCount];
 									for ( int i = 0; i < vcCount; i++ )
-										vertexColors[i] = r.ReadColor();
+										vertexColors[i] = r.ReadRgbaColor();
 								}
 							}
 						}
