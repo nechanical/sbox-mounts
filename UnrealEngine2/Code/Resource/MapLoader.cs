@@ -75,7 +75,7 @@ public sealed partial class MapLoader : SceneLoader<UnrealEngine2Mount>
 		var terrainReceivers = level.Projectors.Any( p => p.ProjectTerrain ) ? new List<ProjectorTerrain>() : null;
 		var meshReceivers = level.Projectors.Any( p => p.ProjectStaticMesh ) ? new List<ProjectorMesh>() : null;
 		var parsedStaticMeshes = new Dictionary<(string, int), UnrealStaticMeshData>();
-		BuildTerrains( pkg, level.Terrains, terrainReceivers, probeSamples );
+		BuildTerrains( pkg, level.Terrains, terrainReceivers, probeSamples, parsedStaticMeshes );
 		BuildStaticMeshes( pkg, level.StaticMeshes, level.SkyZone, onlySkyZone: false, parent: null, meshReceivers, ambientSoundOwners, probeSamples, parsedStaticMeshes );
 		BuildBlockingVolumes( pkg, level.BlockingVolumes );
 		BuildGameplayVolumes( pkg, level.GameplayVolumes, level.PlayerStarts, level.CheckpointSources );

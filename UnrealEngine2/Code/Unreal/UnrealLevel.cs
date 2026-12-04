@@ -248,14 +248,37 @@ public sealed class UnrealTerrainLayer
 	}
 }
 
+public sealed class UnrealTerrainDecoLayer
+{
+	public bool ShowOnTerrain { get; init; } = true;
+	public UnrealObjectRef StaticMeshRef { get; init; }
+	public UnrealObjectRef DensityMapRef { get; init; }
+	public UnrealObjectRef ScaleMapRef { get; init; }
+	public UnrealObjectRef ColorMapRef { get; init; }
+	public UVec3 ScaleMin { get; init; } = new( 1f, 1f, 1f );
+	public UVec3 ScaleMax { get; init; } = new( 1f, 1f, 1f );
+	public float DensityMin { get; init; } = 1f;
+	public float DensityMax { get; init; } = 1f;
+	public float FadeoutMin { get; init; }
+	public float FadeoutMax { get; init; }
+	public int MaxPerQuad { get; init; } = 1;
+	public int Seed { get; init; }
+	public bool AlignToTerrain { get; init; }
+	public bool ShowOnInvisibleTerrain { get; init; }
+	public bool DisregardTerrainLighting { get; init; }
+	public bool RandomYaw { get; init; }
+}
+
 public sealed class UnrealTerrainActor
 {
 	public string Name { get; init; }
 	public UVec3 Location { get; init; }
 	public UVec3 TerrainScale { get; init; } = new( 64f, 64f, 64f );
 	public bool Inverted { get; init; }
+	public float DecoLayerOffset { get; init; }
 	public UnrealObjectRef HeightmapRef { get; init; }
 	public List<UnrealTerrainLayer> Layers { get; init; } = new();
+	public List<UnrealTerrainDecoLayer> DecoLayers { get; init; } = new();
 	public int[] QuadVisibilityBitmap { get; init; } = Array.Empty<int>();
 	public int[] EdgeTurnBitmap { get; init; } = Array.Empty<int>();
 	public UVec3[] SerializedVertices { get; init; } = Array.Empty<UVec3>();
@@ -1290,15 +1313,21 @@ public static class UnrealLevel
 		var mapProp = props.Find( "TerrainMap" );
 		if ( mapProp == null || mapProp.IntValue == 0 ) return null;
 
+		// UE2 ATerrainInfo evaluates the fixed Layers[32] array in order and stops at the first empty slot
+		// (missing array index, null Texture, or null AlphaMap on an overlay layer). Maps such as KF-MountainPass,
+		// KF-HillbillyHorror and KF-Stronghold intentionally leave an empty slot before DecoLayer paint masks.
 		var layers = new List<UnrealTerrainLayer>();
+		int expectedLayerIndex = 0;
 		foreach ( var lp in props.FindAll( "Layers" ).OrderBy( p => p.ArrayIndex ) )
 		{
-			if ( lp.StructProperties == null ) continue;
+			if ( lp.ArrayIndex != expectedLayerIndex ) break;
+			if ( lp.StructProperties == null ) break;
 			var texProp = lp.StructProperties.Find( "Texture" );
-			if ( texProp == null || texProp.IntValue == 0 ) continue;
+			if ( texProp == null || texProp.IntValue == 0 ) break;
+			var alphaProp = lp.StructProperties.Find( "AlphaMap" );
+			if ( expectedLayerIndex > 0 && (alphaProp == null || alphaProp.IntValue == 0) ) break;
 
 			var owner = lp.SourcePackage ?? pkg;
-			var alphaProp = lp.StructProperties.Find( "AlphaMap" );
 			var matrix = lp.StructProperties.Find( "TerrainMatrix" );
 			var textureMatrix = lp.StructProperties.Find( "TextureMatrix" );
 			var matrixReader = matrix != null || textureMatrix != null ? GetPropertyReader( pkg, r, lp ) : r;
@@ -1315,6 +1344,46 @@ public static class UnrealLevel
 				TerrainMatrix = ReadTerrainMatrix( owner, matrixReader, matrix )
 					?? ReadTerrainMatrix( owner, matrixReader, textureMatrix )
 			} );
+			expectedLayerIndex++;
+		}
+
+		var decoLayers = new List<UnrealTerrainDecoLayer>();
+		var decoProp = props.Find( "DecoLayers" );
+		if ( decoProp != null && decoProp.RawSize > 0 )
+		{
+			var decoOwner = decoProp.SourcePackage ?? pkg;
+			var decoReader = GetPropertyReader( pkg, r, decoProp );
+			foreach ( var dp in UnrealProperties.ReadStructArray( decoProp, decoReader, decoOwner ) )
+			{
+				var meshProp = dp.Find( "StaticMesh" );
+				var densityProp = dp.Find( "DensityMap" );
+				var scaleMapProp = dp.Find( "ScaleMap" );
+				var colorMapProp = dp.Find( "ColorMap" );
+				var (scaleMin, scaleMax) = ReadRangeVector( dp.Find( "ScaleMultiplier" ), decoReader, decoOwner,
+					new UVec3( 1f, 1f, 1f ), new UVec3( 1f, 1f, 1f ) );
+				var (densMin, densMax) = ReadRange( dp.Find( "DensityMultiplier" ), decoReader, decoOwner, 1f, 1f );
+				var (fadeMin, fadeMax) = ReadRange( dp.Find( "FadeoutRadius" ), decoReader, decoOwner, 0f, 0f );
+				decoLayers.Add( new UnrealTerrainDecoLayer
+				{
+					ShowOnTerrain = dp.GetInt( "ShowOnTerrain", 1 ) != 0,
+					StaticMeshRef = meshProp != null && meshProp.IntValue != 0 ? decoOwner.ResolveRef( meshProp.IntValue ) : default,
+					DensityMapRef = densityProp != null && densityProp.IntValue != 0 ? decoOwner.ResolveRef( densityProp.IntValue ) : default,
+					ScaleMapRef = scaleMapProp != null && scaleMapProp.IntValue != 0 ? decoOwner.ResolveRef( scaleMapProp.IntValue ) : default,
+					ColorMapRef = colorMapProp != null && colorMapProp.IntValue != 0 ? decoOwner.ResolveRef( colorMapProp.IntValue ) : default,
+					ScaleMin = scaleMin,
+					ScaleMax = scaleMax,
+					DensityMin = densMin,
+					DensityMax = densMax,
+					FadeoutMin = fadeMin,
+					FadeoutMax = fadeMax,
+					MaxPerQuad = dp.GetInt( "MaxPerQuad", 1 ),
+					Seed = dp.GetInt( "Seed", 0 ),
+					AlignToTerrain = dp.GetInt( "AlignToTerrain", 0 ) != 0,
+					ShowOnInvisibleTerrain = dp.GetInt( "ShowOnInvisibleTerrain", 0 ) != 0,
+					DisregardTerrainLighting = dp.GetInt( "DisregardTerrainLighting", 0 ) != 0,
+					RandomYaw = dp.GetInt( "RandomYaw", 0 ) != 0
+				} );
+			}
 		}
 
 		var quadVisProp = props.Find( "QuadVisibilityBitmap" );
@@ -1383,8 +1452,10 @@ public static class UnrealLevel
 			Location = props.GetVec3( "Location" ),
 			TerrainScale = props.Find( "TerrainScale" )?.Vec3Value ?? new UVec3( 64f, 64f, 64f ),
 			Inverted = props.GetBool( "Inverted" ),
+			DecoLayerOffset = props.GetFloat( "DecoLayerOffset", 0f ),
 			HeightmapRef = (mapProp.SourcePackage ?? pkg).ResolveRef( mapProp.IntValue ),
 			Layers = layers,
+			DecoLayers = decoLayers,
 			QuadVisibilityBitmap = quadVis,
 			EdgeTurnBitmap = edgeTurn,
 			SerializedVertices = serializedVerts,

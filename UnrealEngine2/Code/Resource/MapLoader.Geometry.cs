@@ -259,7 +259,7 @@ public sealed partial class MapLoader
 	}
 
 	void BuildTerrains( UnrealPackage pkg, List<UnrealTerrainActor> terrains, List<ProjectorTerrain> projectorReceivers,
-		List<BakedLightSample> probeSamples = null )
+		List<BakedLightSample> probeSamples = null, Dictionary<(string, int), UnrealStaticMeshData> parsedStaticMeshes = null )
 	{
 		const int MaxSplatLayers = 8;
 
@@ -267,7 +267,7 @@ public sealed partial class MapLoader
 		{
 			try
 			{
-				BuildTerrain( pkg, terrain, projectorReceivers, probeSamples, MaxSplatLayers );
+				BuildTerrain( pkg, terrain, projectorReceivers, probeSamples, parsedStaticMeshes, MaxSplatLayers );
 			}
 			catch ( Exception ex )
 			{
@@ -276,8 +276,39 @@ public sealed partial class MapLoader
 		}
 	}
 
+	static bool GetQuadBit( int[] bitmap, int quadIdx, bool defaultVal )
+	{
+		if ( bitmap == null || bitmap.Length == 0 ) return defaultVal;
+		int word = quadIdx >> 5;
+		if ( word < 0 || word >= bitmap.Length ) return defaultVal;
+		return (bitmap[word] & (1 << (quadIdx & 31))) != 0;
+	}
+
+	static byte SampleAlphaBilinear( byte[] alpha, int aw, int ah, int sx, int sy, int dstW, int dstH )
+	{
+		if ( aw == dstW && ah == dstH )
+			return alpha[sy * aw + sx];
+
+		float fx = ((sx + 0.5f) * aw / dstW) - 0.5f;
+		float fy = ((sy + 0.5f) * ah / dstH) - 0.5f;
+		int x0 = Math.Clamp( (int)MathF.Floor( fx ), 0, aw - 1 );
+		int y0 = Math.Clamp( (int)MathF.Floor( fy ), 0, ah - 1 );
+		int x1 = Math.Clamp( x0 + 1, 0, aw - 1 );
+		int y1 = Math.Clamp( y0 + 1, 0, ah - 1 );
+		float tx = Math.Clamp( fx - x0, 0f, 1f );
+		float ty = Math.Clamp( fy - y0, 0f, 1f );
+
+		float a00 = alpha[y0 * aw + x0];
+		float a10 = alpha[y0 * aw + x1];
+		float a01 = alpha[y1 * aw + x0];
+		float a11 = alpha[y1 * aw + x1];
+		float top = a00 + (a10 - a00) * tx;
+		float bot = a01 + (a11 - a01) * tx;
+		return (byte)Math.Clamp( (int)MathF.Round( top + (bot - top) * ty ), 0, 255 );
+	}
+
 	void BuildTerrain( UnrealPackage pkg, UnrealTerrainActor terrain, List<ProjectorTerrain> projectorReceivers,
-		List<BakedLightSample> probeSamples, int MaxSplatLayers )
+		List<BakedLightSample> probeSamples, Dictionary<(string, int), UnrealStaticMeshData> parsedStaticMeshes, int MaxSplatLayers )
 	{
 			if ( !Host.TryResolveObject( pkg, terrain.HeightmapRef, ".utx", out var hmPkg, out var hmExp, classPredicate: UnrealEngine2Mount.IsTextureClass ) )
 				return;
@@ -350,15 +381,6 @@ public sealed partial class MapLoader
 					}
 					normals[py * w + px] = n.LengthSquared > 1e-6f ? n.Normal : (terrain.Inverted ? Vector3.Down : Vector3.Up);
 				}
-			}
-
-			// Helper for UE2 terrain quad bitmaps (32 bits per int, indexed by py * w + px)
-			static bool GetQuadBit( int[] bitmap, int quadIdx, bool defaultVal )
-			{
-				if ( bitmap == null || bitmap.Length == 0 ) return defaultVal;
-				int word = quadIdx >> 5;
-				if ( word < 0 || word >= bitmap.Length ) return defaultVal;
-				return (bitmap[word] & (1 << (quadIdx & 31))) != 0;
 			}
 
 			// Emit one unified terrain mesh (preserving visibility holes & edge-turn diagonals)
@@ -461,29 +483,6 @@ public sealed partial class MapLoader
 			var splat0Bytes = new byte[splatW * splatH * 4];
 			var splat1Bytes = new byte[splatW * splatH * 4];
 
-			static byte SampleAlphaBilinear( byte[] alpha, int aw, int ah, int sx, int sy, int dstW, int dstH )
-			{
-				if ( aw == dstW && ah == dstH )
-					return alpha[sy * aw + sx];
-
-				float fx = ((sx + 0.5f) * aw / dstW) - 0.5f;
-				float fy = ((sy + 0.5f) * ah / dstH) - 0.5f;
-				int x0 = Math.Clamp( (int)MathF.Floor( fx ), 0, aw - 1 );
-				int y0 = Math.Clamp( (int)MathF.Floor( fy ), 0, ah - 1 );
-				int x1 = Math.Clamp( x0 + 1, 0, aw - 1 );
-				int y1 = Math.Clamp( y0 + 1, 0, ah - 1 );
-				float tx = Math.Clamp( fx - x0, 0f, 1f );
-				float ty = Math.Clamp( fy - y0, 0f, 1f );
-
-				float a00 = alpha[y0 * aw + x0];
-				float a10 = alpha[y0 * aw + x1];
-				float a01 = alpha[y1 * aw + x0];
-				float a11 = alpha[y1 * aw + x1];
-				float top = a00 + (a10 - a00) * tx;
-				float bot = a01 + (a11 - a01) * tx;
-				return (byte)Math.Clamp( (int)MathF.Round( top + (bot - top) * ty ), 0, 255 );
-			}
-
 			for ( int sy = 0; sy < splatH; sy++ )
 			{
 				for ( int sx = 0; sx < splatW; sx++ )
@@ -562,6 +561,337 @@ public sealed partial class MapLoader
 			var col = go.AddComponent<ModelCollider>();
 			col.Model = model;
 			col.Static = true;
+
+			if ( terrain.DecoLayers.Count > 0 )
+				BuildTerrainDecoLayers( pkg, terrain, terrainKey, go, w, h, positions, normals, hasBakedVertexColors, parsedStaticMeshes );
+	}
+
+	sealed record DecoSectionTemplate(
+		string MaterialKey,
+		Material PrimaryMaterial,
+		Material SecondaryMaterial,
+		Vector3[] Positions,
+		Vector3[] Normals,
+		Vector2[] Uvs,
+		int[] Indices );
+
+	void BuildTerrainDecoLayers(
+		UnrealPackage pkg,
+		UnrealTerrainActor terrain,
+		string terrainKey,
+		GameObject terrainGo,
+		int w,
+		int h,
+		Vector3[] positions,
+		Vector3[] normals,
+		bool hasBakedVertexColors,
+		Dictionary<(string, int), UnrealStaticMeshData> parsedStaticMeshes )
+	{
+		var cells = new Dictionary<(int X, int Y), Dictionary<string, StaticMeshBatch>>();
+		float offsetDist = terrain.DecoLayerOffset * UnrealMath.UnitScale;
+
+		for ( int di = 0; di < terrain.DecoLayers.Count; di++ )
+		{
+			var deco = terrain.DecoLayers[di];
+			if ( !deco.ShowOnTerrain || deco.StaticMeshRef.IsNull || deco.DensityMapRef.IsNull || deco.MaxPerQuad <= 0 )
+				continue;
+
+			if ( !Host.TryResolveObject( pkg, deco.DensityMapRef, ".utx", out var dmPkg, out var dmExp, classPredicate: UnrealEngine2Mount.IsTextureClass ) )
+				continue;
+			var dmTex = UnrealTexture.ReadTexture( dmPkg, dmExp );
+			if ( dmTex.Mips.Count == 0 ) continue;
+			var dmMip = dmTex.Mips[0];
+			var densityBytes = DecodeTerrainAlphaMap( dmTex, dmMip );
+			if ( densityBytes == null || dmMip.Width <= 0 || dmMip.Height <= 0 ) continue;
+
+			if ( !Host.TryResolveObject( pkg, deco.StaticMeshRef, ".usx", out var meshPkg, out var meshExp, expectedClass: "StaticMesh" ) )
+				continue;
+
+			UnrealStaticMeshData meshData = null;
+			var meshKey = (meshPkg.RelativePath ?? meshPkg.PackageName, meshExp.Index);
+			if ( parsedStaticMeshes != null && parsedStaticMeshes.TryGetValue( meshKey, out var cached ) )
+			{
+				meshData = cached;
+			}
+			else
+			{
+				try
+				{
+					meshData = UnrealStaticMesh.Read( meshPkg, meshExp );
+				}
+				catch ( Exception ex )
+				{
+					Log.Warning( $"Skipping unreadable deco static mesh {meshPkg.PackageName}.{meshExp.FullName}: {ex.Message}" );
+				}
+				if ( parsedStaticMeshes != null )
+					parsedStaticMeshes[meshKey] = meshData;
+			}
+
+			if ( meshData == null || meshData.Vertices.Length == 0 || meshData.Indices.Length == 0 || meshData.Sections.Length == 0 )
+				continue;
+
+			(byte[] Rgba, int W, int H) scaleMap = default;
+			if ( !deco.ScaleMapRef.IsNull && Host.TryResolveObject( pkg, deco.ScaleMapRef, ".utx", out var smPkg, out var smExp, classPredicate: UnrealEngine2Mount.IsTextureClass ) )
+			{
+				var smTex = UnrealTexture.ReadTexture( smPkg, smExp );
+				if ( smTex.Mips.Count > 0 && UnrealTexture.DecodeToRgba8( smTex, smTex.Mips[0] ) is { } rgba )
+					scaleMap = (rgba, smTex.Mips[0].Width, smTex.Mips[0].Height);
+			}
+
+			(byte[] Rgba, int W, int H) colorMap = default;
+			if ( !deco.ColorMapRef.IsNull && Host.TryResolveObject( pkg, deco.ColorMapRef, ".utx", out var cmPkg, out var cmExp, classPredicate: UnrealEngine2Mount.IsTextureClass ) )
+			{
+				var cmTex = UnrealTexture.ReadTexture( cmPkg, cmExp );
+				if ( cmTex.Mips.Count > 0 && UnrealTexture.DecodeToRgba8( cmTex, cmTex.Mips[0] ) is { } rgba )
+					colorMap = (rgba, cmTex.Mips[0].Width, cmTex.Mips[0].Height);
+			}
+
+			bool useTerrainVertexLighting = hasBakedVertexColors && !deco.DisregardTerrainLighting;
+			var overrides = new MaterialOverrides( VertexLighting: useTerrainVertexLighting );
+			var uv0 = meshData.UvChannels.Length > 0 ? meshData.UvChannels[0] : null;
+			var templates = new List<DecoSectionTemplate>( meshData.Sections.Length );
+
+			for ( int s = 0; s < meshData.Sections.Length; s++ )
+			{
+				var sec = meshData.Sections[s];
+				int idxCount = sec.NumFaces * 3;
+				if ( idxCount <= 0 || sec.FirstIndex + idxCount > meshData.Indices.Length )
+					continue;
+
+				var matRef = s < meshData.Materials.Count ? meshData.Materials[s].MaterialRef : default;
+				var matOwner = matRef.OwnerPackage ?? meshPkg;
+				string matKey = matRef.IsNull
+					? $"__default__|{overrides.Variant}"
+					: $"{matRef.PackageName}.{matRef.ObjectPath}|{overrides.Variant}";
+				var passes = Host.GetOrCreateMaterialPasses( matOwner, matRef, overrides );
+				var mat = passes?.Primary ?? Host.GetFallbackMaterial();
+
+				var localPos = new List<Vector3>();
+				var localNrm = new List<Vector3>();
+				var localUv = new List<Vector2>();
+				var localIdx = new List<int>( idxCount );
+				var remap = new Dictionary<int, int>();
+
+				int AddLocalVert( int srcIdx )
+				{
+					if ( remap.TryGetValue( srcIdx, out int dst ) ) return dst;
+					dst = localPos.Count;
+					remap[srcIdx] = dst;
+					var v = meshData.Vertices[srcIdx];
+					localPos.Add( UnrealMath.ToPosition( v.Position ) );
+					var n = UnrealMath.ToDirection( v.Normal );
+					localNrm.Add( n.LengthSquared > 1e-6f ? n.Normal : Vector3.Up );
+					localUv.Add( uv0 != null && srcIdx < uv0.Length ? new Vector2( uv0[srcIdx].X, uv0[srcIdx].Y ) : Vector2.Zero );
+					return dst;
+				}
+
+				for ( int f = 0; f < sec.NumFaces; f++ )
+				{
+					int baseI = sec.FirstIndex + f * 3;
+					int i0 = meshData.Indices[baseI];
+					int i1 = meshData.Indices[baseI + 1];
+					int i2 = meshData.Indices[baseI + 2];
+					if ( i0 >= meshData.Vertices.Length || i1 >= meshData.Vertices.Length || i2 >= meshData.Vertices.Length )
+						continue;
+					localIdx.Add( AddLocalVert( i0 ) );
+					localIdx.Add( AddLocalVert( i1 ) );
+					localIdx.Add( AddLocalVert( i2 ) );
+				}
+
+				if ( localPos.Count > 0 && localIdx.Count >= 3 )
+					templates.Add( new DecoSectionTemplate( matKey, mat, passes?.Secondary, localPos.ToArray(), localNrm.ToArray(), localUv.ToArray(), localIdx.ToArray() ) );
+			}
+
+			if ( templates.Count == 0 )
+				continue;
+
+			int seed = unchecked( deco.Seed * 73856093 ^ di * 19349663 ^ 0x517CC1B7 );
+			var rng = new Random( seed );
+			int dw = dmMip.Width, dh = dmMip.Height;
+
+			for ( int py = 0; py < h - 1; py++ )
+			{
+				for ( int px = 0; px < w - 1; px++ )
+				{
+					int quadIdx = py * w + px;
+					if ( !deco.ShowOnInvisibleTerrain && !GetQuadBit( terrain.QuadVisibilityBitmap, quadIdx, defaultVal: true ) )
+						continue;
+
+					float density = SampleAlphaBilinear( densityBytes, dw, dh, px, py, w, h ) / 255f;
+					if ( density <= 0f )
+						continue;
+
+					float mult = deco.DensityMin + (deco.DensityMax - deco.DensityMin) * rng.NextSingle();
+					if ( mult <= 0f )
+						continue;
+
+					float expected = density * mult * deco.MaxPerQuad;
+					int count = (int)MathF.Floor( expected );
+					if ( rng.NextSingle() < expected - count )
+						count++;
+					count = Math.Clamp( count, 0, deco.MaxPerQuad );
+					if ( count <= 0 )
+						continue;
+
+					bool edgeTurned = GetQuadBit( terrain.EdgeTurnBitmap, quadIdx, defaultVal: false );
+					int i00 = quadIdx;
+					int i10 = i00 + 1;
+					int i01 = i00 + w;
+					int i11 = i01 + 1;
+
+					var p00 = positions[i00];
+					var p10 = positions[i10];
+					var p01 = positions[i01];
+					var p11 = positions[i11];
+					var n00 = normals[i00];
+					var n10 = normals[i10];
+					var n01 = normals[i01];
+					var n11 = normals[i11];
+
+					Vector3 mapScale = Vector3.One;
+					if ( scaleMap.Rgba != null && scaleMap.W > 0 && scaleMap.H > 0 )
+					{
+						int sx = Math.Clamp( px * scaleMap.W / w, 0, scaleMap.W - 1 );
+						int sy = Math.Clamp( py * scaleMap.H / h, 0, scaleMap.H - 1 );
+						int o = (sy * scaleMap.W + sx) * 4;
+						mapScale = new Vector3( scaleMap.Rgba[o] / 255f, scaleMap.Rgba[o + 1] / 255f, scaleMap.Rgba[o + 2] / 255f );
+					}
+
+					Vector3 mapColor = Vector3.One;
+					if ( colorMap.Rgba != null && colorMap.W > 0 && colorMap.H > 0 )
+					{
+						int cx = Math.Clamp( px * colorMap.W / w, 0, colorMap.W - 1 );
+						int cy = Math.Clamp( py * colorMap.H / h, 0, colorMap.H - 1 );
+						int o = (cy * colorMap.W + cx) * 4;
+						mapColor = new Vector3( colorMap.Rgba[o] / 255f, colorMap.Rgba[o + 1] / 255f, colorMap.Rgba[o + 2] / 255f );
+					}
+
+					for ( int k = 0; k < count; k++ )
+					{
+						float u = rng.NextSingle();
+						float v = rng.NextSingle();
+
+						Vector3 pos;
+						if ( !edgeTurned )
+						{
+							pos = u >= v
+								? p00 + (p10 - p00) * u + (p11 - p10) * v
+								: p00 + (p01 - p00) * v + (p11 - p01) * u;
+						}
+						else
+						{
+							pos = u + v <= 1f
+								? p00 + (p10 - p00) * u + (p01 - p00) * v
+								: p11 + (p01 - p11) * (1f - u) + (p10 - p11) * (1f - v);
+						}
+
+						var topN = n00 + (n10 - n00) * u;
+						var botN = n01 + (n11 - n01) * u;
+						var n = topN + (botN - topN) * v;
+						n = n.LengthSquared > 1e-6f ? n.Normal : (terrain.Inverted ? Vector3.Down : Vector3.Up);
+						pos += n * offsetDist;
+
+						float sx = (deco.ScaleMin.X + (deco.ScaleMax.X - deco.ScaleMin.X) * rng.NextSingle()) * mapScale.x;
+						float sy = (deco.ScaleMin.Y + (deco.ScaleMax.Y - deco.ScaleMin.Y) * rng.NextSingle()) * mapScale.y;
+						float sz = (deco.ScaleMin.Z + (deco.ScaleMax.Z - deco.ScaleMin.Z) * rng.NextSingle()) * mapScale.z;
+						if ( sx <= 1e-4f || sy <= 1e-4f || sz <= 1e-4f )
+							continue;
+
+						var scale = new Vector3( sx, sy, sz );
+						var invScale = new Vector3( 1f / sx, 1f / sy, 1f / sz );
+						var baseRot = deco.AlignToTerrain ? Rotation.FromToRotation( Vector3.Up, n ) : Rotation.Identity;
+						var rot = deco.RandomYaw ? baseRot * Rotation.FromYaw( rng.NextSingle() * 360f ) : baseRot;
+
+						Color32 vertCol;
+						if ( useTerrainVertexLighting )
+						{
+							var c00 = terrain.VertexColors[i00];
+							var c10 = terrain.VertexColors[i10];
+							var c01 = terrain.VertexColors[i01];
+							var c11 = terrain.VertexColors[i11];
+							float rTop = c00.R + (c10.R - c00.R) * u;
+							float rBot = c01.R + (c11.R - c01.R) * u;
+							float gTop = c00.G + (c10.G - c00.G) * u;
+							float gBot = c01.G + (c11.G - c01.G) * u;
+							float bTop = c00.B + (c10.B - c00.B) * u;
+							float bBot = c01.B + (c11.B - c01.B) * u;
+							byte cr = (byte)Math.Clamp( (int)MathF.Round( (rTop + (rBot - rTop) * v) * mapColor.x ), 0, 255 );
+							byte cg = (byte)Math.Clamp( (int)MathF.Round( (gTop + (gBot - gTop) * v) * mapColor.y ), 0, 255 );
+							byte cb = (byte)Math.Clamp( (int)MathF.Round( (bTop + (bBot - bTop) * v) * mapColor.z ), 0, 255 );
+							vertCol = new Color32( cr, cg, cb, 255 );
+						}
+						else
+						{
+							vertCol = new Color32(
+								(byte)Math.Clamp( (int)MathF.Round( 255f * mapColor.x ), 0, 255 ),
+								(byte)Math.Clamp( (int)MathF.Round( 255f * mapColor.y ), 0, 255 ),
+								(byte)Math.Clamp( (int)MathF.Round( 255f * mapColor.z ), 0, 255 ),
+								255 );
+						}
+
+						var cellKey = ((int)MathF.Floor( pos.x / BakedBatchCellSize ), (int)MathF.Floor( pos.y / BakedBatchCellSize ));
+						if ( !cells.TryGetValue( cellKey, out var cellBatches ) )
+							cells[cellKey] = cellBatches = new Dictionary<string, StaticMeshBatch>( StringComparer.OrdinalIgnoreCase );
+
+						foreach ( var tmpl in templates )
+						{
+							if ( !cellBatches.TryGetValue( tmpl.MaterialKey, out var batch ) )
+								cellBatches[tmpl.MaterialKey] = batch = new StaticMeshBatch( tmpl.PrimaryMaterial, tmpl.SecondaryMaterial );
+
+							int baseVert = batch.Vertices.Count;
+							for ( int vi = 0; vi < tmpl.Positions.Length; vi++ )
+							{
+								var worldPos = pos + rot * (tmpl.Positions[vi] * scale);
+								var worldNrm = (rot * (tmpl.Normals[vi] * invScale)).Normal;
+								if ( worldNrm.LengthSquared < 0.001f ) worldNrm = Vector3.Up;
+								batch.AddVertex( new UeStaticVertex( worldPos, worldNrm, tmpl.Uvs[vi], vertCol ) );
+							}
+							for ( int ii = 0; ii < tmpl.Indices.Length; ii++ )
+								batch.Indices.Add( baseVert + tmpl.Indices[ii] );
+						}
+					}
+				}
+			}
+		}
+
+		if ( cells.Count == 0 )
+			return;
+
+		var decoRoot = new GameObject( true, $"{terrain.Name}_Deco" ) { Parent = terrainGo, IsStatic = true };
+		foreach ( var (cell, cellBatches) in cells )
+		{
+			string suffix = cells.Count > 1 ? $"_{cell.X}_{cell.Y}" : string.Empty;
+			var builder = Model.Builder.WithName( $"{terrainKey}/deco{suffix}" );
+			int meshCount = 0;
+			foreach ( var batch in cellBatches.Values )
+			{
+				if ( batch.Vertices.Count == 0 || batch.Indices.Count < 3 ) continue;
+				var bounds = new BBox( batch.Min, batch.Max );
+				var mesh = new Mesh( batch.Material ) { Bounds = bounds };
+				mesh.CreateVertexBuffer( batch.Vertices.Count, batch.Vertices );
+				mesh.CreateIndexBuffer( batch.Indices.Count, batch.Indices );
+				builder.AddMesh( mesh );
+				meshCount++;
+
+				if ( batch.SecondaryMaterial != null )
+				{
+					var transMesh = new Mesh( batch.SecondaryMaterial ) { Bounds = bounds };
+					transMesh.CreateVertexBuffer( batch.Vertices.Count, batch.Vertices );
+					transMesh.CreateIndexBuffer( batch.Indices.Count, batch.Indices );
+					builder.AddMesh( transMesh );
+				}
+			}
+
+			if ( meshCount > 0 )
+			{
+				var decoModel = builder.Create();
+				_generatedModels.Add( decoModel );
+				var cellGo = new GameObject( true, $"Deco{suffix}" ) { Parent = decoRoot, IsStatic = true };
+				var mr = cellGo.AddComponent<ModelRenderer>();
+				mr.Model = decoModel;
+				mr.RenderType = ModelRenderer.ShadowRenderType.Off;
+			}
+		}
 	}
 
 	static byte[] DecodeTerrainAlphaMap( UnrealTextureData texture, UnrealMipmap mip )
@@ -587,8 +917,19 @@ public sealed partial class MapLoader
 
 		var rgba = UnrealTexture.DecodeToRgba8( texture, mip );
 		if ( rgba == null || rgba.Length < pixels * 4 ) return null;
+		int channelOffset = 3;
+		if ( texture.Format == UnrealTextureFormat.P8 )
+		{
+			// UE2 grayscale P8 terrain/deco masks store density in the palette RGB with opaque 255 alpha (e.g. KF-Manor).
+			bool allOpaqueAlpha = true;
+			for ( int p = 0; p < pixels; p++ )
+			{
+				if ( rgba[p * 4 + 3] != 255 ) { allOpaqueAlpha = false; break; }
+			}
+			if ( allOpaqueAlpha ) channelOffset = 0;
+		}
 		var channel = new byte[pixels];
-		for ( int p = 0; p < pixels; p++ ) channel[p] = rgba[p * 4 + 3];
+		for ( int p = 0; p < pixels; p++ ) channel[p] = rgba[p * 4 + channelOffset];
 		return channel;
 	}
 
