@@ -55,44 +55,6 @@ public sealed class SkeletalMeshLoader( string packageRelPath, string packageNam
 		return BuildModel( Host, pkg, exp, Path ) ?? Model.Error;
 	}
 
-	protected override async Task<object> LoadAsync()
-	{
-		var (pkg, exp, skm, pinnedAnims) = await GameTask.RunInThreadAsync( () =>
-		{
-			var p = Host.LoadPackageByPath( packageRelPath, packageName );
-			var e = p.FindExport( exportPath, expectedClass: "SkeletalMesh" );
-			if ( e == null ) return (p, (UnrealExport)null, (UnrealSkeletalMeshData)null, (List<UnrealMeshAnimationData>)null);
-
-			var parsed = UnrealSkeletalMesh.ReadMesh( p, e );
-			// Pre-parse animation track data on the worker thread and keep strong references
-			// until BuildModel consumes them on the main thread.
-			var anims = new List<UnrealMeshAnimationData>();
-			if ( parsed.RefSkeleton.Length > 0 )
-			{
-				if ( Host.TryResolveObject( p, parsed.DefaultAnim, ".ukx", out var animOwner, out var animExp, expectedClass: "MeshAnimation" ) )
-				{
-					try { anims.Add( Host.GetAnimationData( animOwner, animExp ) ); }
-					catch ( Exception ex ) when ( ex is IOException or InvalidDataException ) { }
-				}
-				var bones = new Dictionary<string, int>( StringComparer.OrdinalIgnoreCase );
-				for ( int i = 0; i < parsed.RefSkeleton.Length; i++ ) bones.TryAdd( parsed.RefSkeleton[i].Name, i );
-				foreach ( var sec in Host.GetSecondaryAnimations( p, e, parsed, bones ) )
-				{
-					try { anims.Add( Host.GetAnimationData( sec.OwnerPackage, sec.LocalExport ) ); }
-					catch ( Exception ex ) when ( ex is IOException or InvalidDataException ) { }
-				}
-			}
-			return (p, e, parsed, anims);
-		} );
-
-		await GameTask.MainThread();
-		if ( !Host.IsMounted || !ReferenceEquals( Host.GetByPath( Path ), this ) || exp == null || skm == null ) return Model.Error;
-
-		var model = BuildModel( Host, pkg, exp, Path, preloaded: skm ) ?? Model.Error;
-		pinnedAnims?.Clear();
-		return model;
-	}
-
 	public static Model BuildModel( UnrealEngine2Mount host, UnrealPackage pkg, UnrealExport export, string modelName,
 		UnrealObjectRef[] skinOverrides = null, UnrealPackage skinOwnerPkg = null, UnrealSkeletalMeshData preloaded = null )
 	{

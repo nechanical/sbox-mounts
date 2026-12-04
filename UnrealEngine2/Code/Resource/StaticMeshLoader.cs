@@ -52,22 +52,6 @@ public sealed class StaticMeshLoader( string packageRelPath, string packageName,
 		return BuildModel( Host, pkg, exp, Path ) ?? Model.Error;
 	}
 
-	protected override async Task<object> LoadAsync()
-	{
-		var (pkg, exp, parsed) = await GameTask.RunInThreadAsync( () =>
-		{
-			var p = Host.LoadPackageByPath( packageRelPath, packageName );
-			var e = p.FindExport( exportPath, expectedClass: "StaticMesh" );
-			if ( e == null ) return (p, (UnrealExport)null, (UnrealStaticMeshData)null);
-			return (p, e, UnrealStaticMesh.Read( p, e ));
-		} );
-
-		await GameTask.MainThread();
-		if ( !Host.IsMounted || !ReferenceEquals( Host.GetByPath( Path ), this ) || exp == null || parsed == null ) return Model.Error;
-
-		return BuildModel( Host, pkg, exp, Path, preloaded: parsed ) ?? Model.Error;
-	}
-
 	public static Model BuildModel(
 		UnrealEngine2Mount host,
 		UnrealPackage pkg,

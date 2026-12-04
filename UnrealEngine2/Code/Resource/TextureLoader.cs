@@ -20,22 +20,6 @@ public sealed class TextureLoader( string packageRelPath, string packageName, st
 		return BuildTexture( Host, pkg, exp, Path ) ?? Texture.White;
 	}
 
-	protected override async Task<object> LoadAsync()
-	{
-		var (pkg, exp, prepared) = await GameTask.RunInThreadAsync( () =>
-		{
-			var p = Host.LoadPackageByPath( packageRelPath, packageName );
-			var e = p.FindExport( exportPath, classPredicate: UnrealEngine2Mount.IsTextureClass );
-			if ( e == null ) return (p, (UnrealExport)null, (PreparedTexture)null);
-			return (p, e, PrepareTexture( p, e ));
-		} );
-
-		await GameTask.MainThread();
-		if ( !Host.IsMounted || !ReferenceEquals( Host.GetByPath( Path ), this ) || exp == null ) return Texture.White;
-		if ( prepared != null ) return UploadPrepared( prepared, Path );
-		return BuildProceduralFallback( Host, pkg, exp ) ?? Texture.White;
-	}
-
 	public static Texture BuildTexture( UnrealPackage pkg, UnrealExport export, string resourceName )
 	{
 		var prepared = PrepareTexture( pkg, export );

@@ -227,7 +227,20 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			}
 		}
 
-		// 6. Maps (.rom) + hidden 3D skybox companion scenes
+		// 6. Maps (.rom) + hidden 3D skybox companion scenes + embedded map sounds
+		// Read each map's uncached header once at mount to capture its LevelSummary Title and embedded sounds.
+		var mapTitles = new Dictionary<string, string>( StringComparer.OrdinalIgnoreCase );
+		foreach ( var (relPath, pkg) in EnumeratePackages( "Maps", $"*{MapExtension}", cacheHeaders: false ) )
+		{
+			var title = UnrealLevel.ReadMapTitle( pkg );
+			if ( !string.IsNullOrWhiteSpace( title ) )
+				mapTitles[relPath] = title;
+
+			foreach ( var exp in pkg.Exports )
+				if ( IsSoundExportClass( exp.ClassName ) && exp.SerialSize > 0 )
+					RegisterSounds( context, registered, relPath, pkg, exp, embedded: true );
+		}
+
 		if ( _fileSystem.DirectoryExists( "Maps" ) )
 		{
 			foreach ( var file in _fileSystem.FindFile( "Maps", $"*{MapExtension}", false ) )
@@ -236,19 +249,13 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 				string mapName = Path.GetFileNameWithoutExtension( file );
 				string vPath = $"maps/{file}".Replace( '\\', '/' ).ToLowerInvariant();
 				if ( registered.Add( vPath ) )
-					context.Add( ResourceType.Scene, vPath, new MapLoader( relPath, mapName, skybox: false ) );
+					context.Add( ResourceType.Scene, vPath, new MapLoader( relPath, mapName, skybox: false, title: mapTitles.GetValueOrDefault( relPath ) ) );
 
 				string skyPath = $"maps/{mapName}_skybox{MapExtension}".Replace( '\\', '/' ).ToLowerInvariant();
 				if ( registered.Add( skyPath ) )
 					context.Add( ResourceType.Scene, skyPath, new MapLoader( relPath, mapName, skybox: true ) );
 			}
 		}
-
-		// A SoundEvent in a serialized map must be able to reopen map-local samples by name.
-		foreach ( var (relPath, pkg) in EnumeratePackages( "Maps", $"*{MapExtension}", cacheHeaders: false ) )
-			foreach ( var exp in pkg.Exports )
-				if ( IsSoundExportClass( exp.ClassName ) && exp.SerialSize > 0 )
-					RegisterSounds( context, registered, relPath, pkg, exp, embedded: true );
 
 
 		lock ( _textureAliasLock ) _textureAliasesActive = true;

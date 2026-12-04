@@ -14,7 +14,7 @@ public sealed partial class MapLoader : SceneLoader<UnrealEngine2Mount>
 	readonly string _relPath;
 	readonly string _mapName;
 	readonly bool _skybox;
-	string _title;
+	readonly string _title;
 
 	// SceneLoader serializes the scene and destroys temporary GameObjects; keep strong references
 	// to all generated Models, Materials and Textures until OnSceneUnloaded so they are never GC'd while the scene is active.
@@ -22,11 +22,12 @@ public sealed partial class MapLoader : SceneLoader<UnrealEngine2Mount>
 	readonly List<Material> _generatedMaterials = new();
 	readonly List<Texture> _generatedTextures = new();
 
-	public MapLoader( string relPath, string mapName, bool skybox = false )
+	public MapLoader( string relPath, string mapName, bool skybox = false, string title = null )
 	{
 		_relPath = relPath;
 		_mapName = mapName;
 		_skybox = skybox;
+		_title = !string.IsNullOrWhiteSpace( title ) ? title : mapName;
 
 		bool devOnly = skybox
 			|| mapName.StartsWith( "Auto", StringComparison.OrdinalIgnoreCase )
@@ -34,22 +35,7 @@ public sealed partial class MapLoader : SceneLoader<UnrealEngine2Mount>
 		Flags = Flags.WithFlag( ResourceFlags.DeveloperOnly, devOnly );
 	}
 
-	public override string Title => _title ??= ReadTitle();
-
-	string ReadTitle()
-	{
-		if ( _skybox || Host == null ) return _mapName;
-		try
-		{
-			var pkg = Host.ReadPackageHeaderUncached( _relPath, _mapName );
-			return UnrealLevel.ReadMapTitle( pkg ) ?? _mapName;
-		}
-		catch ( Exception ex )
-		{
-			Log.Warning( $"Failed reading title for {_mapName}: {ex.Message}" );
-			return _mapName;
-		}
-	}
+	public override string Title => _title;
 
 	protected override void BuildScene()
 	{
