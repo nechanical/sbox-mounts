@@ -107,11 +107,10 @@ public sealed partial class UeEmitter
 		return found != null && !found.IsError ? found : null;
 	}
 
-	Vector3 EmitterScale()
-		=> (MathF.Abs( DrawScale ) > 1e-4f ? DrawScale : 1f) * new Vector3(
-			MathF.Abs( DrawScale3D.x ) > 1e-4f ? DrawScale3D.x : 1f,
-			MathF.Abs( DrawScale3D.y ) > 1e-4f ? DrawScale3D.y : 1f,
-			MathF.Abs( DrawScale3D.z ) > 1e-4f ? DrawScale3D.z : 1f );
+	// In UE2, AEmitter.DrawScale / DrawScale3D only scales the editor S_Emitter sprite icon
+	// and never scales ParticleEmitter spawn locations, velocities, accelerations, or particle sizes
+	// (e.g. KF-Manor WaterSplash emitters use DrawScale=2..3 and CandleFlame emitters use DrawScale=0.1).
+	Vector3 EmitterScale() => Vector3.One;
 
 	static Vector3 MaxRangeMagnitude( Vector3 min, Vector3 max ) => min.Abs().ComponentMax( max.Abs() );
 
