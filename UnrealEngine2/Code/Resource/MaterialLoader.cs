@@ -63,6 +63,19 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 
 	static readonly ConditionalWeakTable<Material, List<Texture>> _ownedTextures = new();
 	static readonly ConditionalWeakTable<Material, ProjectorMaterialBinding> _projectorBindings = new();
+	static Material _dynamicTemplate;
+
+	static Material CreateBaseMaterial( string materialName, bool needsLightProbe )
+	{
+		if ( needsLightProbe && Graphics.IsAvailable )
+		{
+			if ( _dynamicTemplate is not { IsValid: true, IsError: false } )
+				_dynamicTemplate = Material.Load( "materials/ue2_dynamic.vmat" );
+			if ( _dynamicTemplate is { IsValid: true, IsError: false } )
+				return _dynamicTemplate.CreateCopy( materialName );
+		}
+		return Material.Create( materialName, "shaders/ue2.shader" );
+	}
 
 	internal sealed class ProjectorMaterialBinding
 	{
@@ -382,7 +395,13 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 		SplitPass pass,
 		Texture lightMapTexture = null )
 	{
-		var mat = Material.Create( materialName, "shaders/ue2.shader" );
+		bool allowBaked = !overrides.Unlit && state.ZTest
+			&& state.BlendMode is not (UnrealBlendMode.Additive or UnrealBlendMode.Modulate or UnrealBlendMode.Darken or UnrealBlendMode.AlphaModulate);
+		bool hasBakedLighting = allowBaked && (lightMapTexture != null || overrides.VertexLighting);
+		bool needsLightProbe = !hasBakedLighting && !overrides.Unlit
+			&& state.BlendMode is not (UnrealBlendMode.Additive or UnrealBlendMode.Modulate or UnrealBlendMode.Darken or UnrealBlendMode.AlphaModulate);
+
+		var mat = CreateBaseMaterial( materialName, needsLightProbe );
 		if ( mat == null )
 			return null;
 
@@ -401,8 +420,6 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 		if ( !state.ZTest )
 			mat.SetFeature( "F_NO_ZTEST", 1 );
 
-		bool allowBaked = !overrides.Unlit && state.ZTest
-			&& state.BlendMode is not (UnrealBlendMode.Additive or UnrealBlendMode.Modulate or UnrealBlendMode.Darken or UnrealBlendMode.AlphaModulate);
 		if ( allowBaked && lightMapTexture != null )
 		{
 			mat.SetFeature( "F_BAKED_LIGHTING", 1 );
