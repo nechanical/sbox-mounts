@@ -128,6 +128,9 @@ struct PixelInput
 
 	BoolAttribute( renderbackfaces, F_RENDER_BACKFACES != 0 );
 	BoolAttribute( alphatest, F_ALPHA_TEST != 0 );
+	// Standalone Slang pass modules skip final_combiner's macro-valued BoolAttribute( NeedsLightProbe, NEEDS_LIGHT_PROBE ),
+	// so declare it explicitly for dynamically lit surfaces (Zeds, weapon viewmodels, dynamic props).
+	BoolAttribute( NeedsLightProbe, F_BAKED_LIGHTING == 0 );
 
 	SamplerState g_sUeWrapWrap < Filter( ANISO ); AddressU( WRAP ); AddressV( WRAP ); >;
 	SamplerState g_sUeClampWrap < Filter( ANISO ); AddressU( CLAMP ); AddressV( WRAP ); >;

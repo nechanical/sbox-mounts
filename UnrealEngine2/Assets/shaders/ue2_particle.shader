@@ -119,11 +119,13 @@ struct PS_INPUT
 				rgb = ApplyUeFog( i.vPositionWs, i.vPositionPs.xy, rgb );
 			return float4( rgb, alpha );
 		#elif S_BLEND_MODE == 1
-			// Boost linear HDR emission to match UE2 gamma-space PTDS_Translucent fire brightness
-			float3 rgb = tex.rgb * tintRgb * ( 2.5 * tintA * fogT );
+			// UE2 PTDS_Translucent multiplies ColorScale * Opacity * Fade * Fog in gamma space;
+			// applying tintA * fogT before SrgbGammaToLinear prevents low-opacity/fading particles
+			// (e.g. WaterSplash mist) from glowing 10-40x too bright in linear HDR.
+			float3 rgb = tex.rgb * SrgbGammaToLinear( i.vColor.rgb * ( tintA * fogT ) ) * 1.5;
 			return float4( rgb, 1.0 );
 		#elif S_BLEND_MODE == 2
-			float3 rgb = tex.rgb * tintRgb * ( tintA * fogT );
+			float3 rgb = tex.rgb * SrgbGammaToLinear( i.vColor.rgb * ( tintA * fogT ) );
 			return float4( rgb, 1.0 );
 		#elif S_BLEND_MODE == 3
 			float3 rgb = lerp( 0.5.xxx, tex.rgb * tintRgb, fogT * tintA );

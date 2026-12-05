@@ -669,8 +669,9 @@ public sealed partial class UeEmitter
 				float rel = p.Lifetime > 0f ? Math.Clamp( p.Age / p.Lifetime, 0f, 1f ) : 1f;
 
 				float sizeMul = EvalSizeScale( def, rel );
-				float halfW = p.StartSize.x * sizeMul;
-				float halfH = p.StartSize.y * sizeMul;
+				// In UE2 USpriteEmitter, StartSizeRange defines full quad width/height (diameter), not half-extent.
+				float halfW = 0.5f * p.StartSize.x * sizeMul;
+				float halfH = 0.5f * p.StartSize.y * sizeMul;
 				if ( halfW <= 0.01f || halfH <= 0.01f ) continue;
 
 				var color = EvalColor( def, p.Age, p.Lifetime, rel );
