@@ -1,0 +1,134 @@
+#ifndef UE2_FOG_SLANGH
+#define UE2_FOG_SLANGH
+
+// UE2 / Direct3D 9 fixed-function distance fog blends in display (sRGB/gamma) space:
+//   out_gamma = lerp( lit_gamma, fog_gamma, fog_opacity )
+// Blending in s&box's linear HDR space instead lifts dark shadows by opacity^(1/2.2),
+// turning negative-DistanceFogStart zones (e.g. KFO-Transit -2500..5700, KF-BioticsLab)
+// into heavy washed-out color filters and making mid-range fog far denser than KF1.
+float3 BlendUeGammaFog( float3 linearColor, float3 linearFogColor, float fogOpacity )
+{
+	if ( fogOpacity <= 0.0 )
+		return linearColor;
+
+	float3 colorGamma = SrgbLinearToGamma( max( linearColor, 0.0 ) );
+	float3 fogGamma = SrgbLinearToGamma( max( linearFogColor, 0.0 ) );
+	return SrgbGammaToLinear( max( lerp( colorGamma, fogGamma, saturate( fogOpacity ) ), 0.0 ) );
+}
+
+float3 ApplyUeFog( float3 worldPosition, float2 screenPosition, float3 color )
+{
+	#if PROGRAM != VFX_PROGRAM_CS
+		float weight = Fog::GetWeight();
+		float3 fallbackColor = color;
+
+		if ( weight < 1.0 )
+		{
+			float3 ray = worldPosition - g_vCameraPositionWs;
+
+			[branch]
+			if ( Fog::GradientAffects( worldPosition, ray ) )
+			{
+				float4 fog = Fog::CalculateGradient( worldPosition, ray );
+				fallbackColor = BlendUeGammaFog( fallbackColor, fog.rgb, fog.a );
+			}
+
+			if ( Fog::CubemapAffects( worldPosition, ray ) )
+			{
+				float4 fog = Fog::CalculateCubemap( worldPosition, ray );
+				fallbackColor = BlendUeGammaFog( fallbackColor, fog.rgb, fog.a );
+			}
+		}
+
+		float3 result = fallbackColor;
+		if ( weight > 0.0 )
+		{
+			float4 fog = Fog::Calculate( worldPosition );
+			float3 foggedColor = BlendUeGammaFog( color, fog.rgb, fog.a );
+			result = weight >= 1.0 ? foggedColor : lerp( fallbackColor, foggedColor, weight );
+		}
+
+		return ApplyVolumetricFog( result, worldPosition, screenPosition );
+	#else
+		return color;
+	#endif
+}
+
+#if defined( COMMON_PS_INPUT_DEFINED )
+// Matches ShadingModelStandard::Shade( PixelInput, Material ) while applying UE2
+// gamma-space distance fog (and transmittance fade for additive surfaces).
+float4 ShadeUeStandard( PixelInput i, Material m, bool applyFog )
+{
+	m.WorldPositionWithOffset = i.vPositionWithOffsetWs;
+	m.WorldPosition = i.vPositionWithOffsetWs + g_vHighPrecisionLightingOffsetWs.xyz;
+	m.ScreenPosition = i.vPositionSs;
+	m.GeometricNormal = i.vNormalWs.xyz;
+	#if ( S_RENDER_BACKFACES )
+		m.GeometricNormal *= i.face ? 1.0f : -1.0f;
+	#endif
+
+	#if !( S_RENDER_BACKFACES ) && !defined( SBOX_TURNS_BACK_FACES )
+		if ( !i.face )
+		{
+			m.GeometricNormal = -m.GeometricNormal;
+			if ( dot( m.Normal, m.GeometricNormal ) < 0.0 ) m.Normal = -m.Normal;
+		}
+	#endif
+
+	#ifdef SBOX_PASS_SLANGH
+		if ( !DepthNormals::WantsDepthNormals() )
+	#endif
+	Decals::Apply( m.WorldPosition, m );
+
+	AdjustAlphaToCoverage( m );
+
+	if ( DepthNormals::WantsDepthNormals() )
+		return DepthNormals::Output( m.Normal, m.Roughness, m.Opacity );
+
+	#ifdef FORWARD_NORMALS_KEEP
+		ForwardNormalsKeep( m.Normal, m.Roughness );
+	#endif
+
+	LightingTerms_t lightingTerms = InitLightingTerms();
+	CombinerInput combinerInput = ShadingModelStandard::MaterialToCombinerInput( m );
+
+	ComputeDirectLighting( lightingTerms, combinerInput );
+	CalculateIndirectLighting( lightingTerms, combinerInput );
+
+	float3 vDiffuseAO = CalculateDiffuseAmbientOcclusion( combinerInput, lightingTerms );
+	lightingTerms.vIndirectDiffuse.rgb *= vDiffuseAO.rgb;
+	lightingTerms.vDiffuse.rgb *= lerp( float3( 1.0, 1.0, 1.0 ), vDiffuseAO.rgb, combinerInput.flAmbientOcclusionDirectDiffuse );
+
+	float3 vSpecularAO = CalculateSpecularAmbientOcclusion( combinerInput, lightingTerms );
+	lightingTerms.vIndirectSpecular.rgb *= vSpecularAO.rgb;
+	lightingTerms.vSpecular.rgb *= lerp( float3( 1.0, 1.0, 1.0 ), vSpecularAO.rgb, combinerInput.flAmbientOcclusionDirectSpecular );
+
+	float3 vDiffuse = ( ( lightingTerms.vDiffuse.rgb + lightingTerms.vIndirectDiffuse.rgb ) * combinerInput.vDiffuseColor.rgb ) + combinerInput.vEmissive.rgb;
+	float3 vSpecular = lightingTerms.vSpecular.rgb + lightingTerms.vIndirectSpecular.rgb;
+
+	#ifdef SURFACE_LIGHT_HOOK
+		vDiffuse += SurfaceLightTotal();
+	#endif
+
+	float4 color = float4( vDiffuse + vSpecular, m.Opacity );
+
+	if ( g_bWireframeMode )
+		return g_vWireframeColor;
+
+	if ( ToolsVis::WantsToolsVis() )
+		return ShadingModelStandard::DoToolsVis( color, m, lightingTerms );
+
+	if ( g_bFogEnabled && applyFog )
+	{
+		#if ( S_ADDITIVE_BLEND )
+			color.a *= Fog::Transmittance( m.WorldPosition, m.ScreenPosition.xy );
+		#else
+			color.rgb = ApplyUeFog( m.WorldPosition, m.ScreenPosition.xy, color.rgb );
+		#endif
+	}
+
+	return color;
+}
+#endif
+
+#endif // UE2_FOG_SLANGH

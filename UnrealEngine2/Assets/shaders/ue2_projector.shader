@@ -5,7 +5,7 @@ HEADER
 
 FEATURES
 {
-	#include "common/features.hlsl"
+	#include "sbox/common_features.slangh"
 	Feature( F_PROJECTOR_BLEND, 0..3 ( 0="Alpha", 1="Modulate", 2="Add", 3="Modulated Add" ), "Blending" );
 	Feature( F_PROJECTOR_SOURCE, 0..2 ( 0="Texture", 1="UvTransform", 2="MaterialGraph" ), "Source" );
 }
@@ -19,7 +19,7 @@ COMMON
 {
 	#define S_TRANSLUCENT 1
 	#define CUSTOM_MATERIAL_INPUTS
-	#include "common/shared.hlsl"
+	#include "sbox/shared.slangh"
 }
 
 struct VS_INPUT
@@ -75,7 +75,8 @@ PS
 		RenderState( DstBlend, INV_SRC_ALPHA );
 	#endif
 
-	#include "common/pixel.hlsl"
+	#include "sbox/pixel.slangh"
+	#include "ue2_fog.slangh"
 
 	float4 g_vProjectorVolume < Attribute( "ProjectorVolume" ); >;
 	bool g_bProjectorGradient < Attribute( "ProjectorGradient" ); Default( 0 ); >;
@@ -110,7 +111,7 @@ PS
 				return g_tDecalUvTransforms.Load( int3( row, 0, 0 ) );
 			}
 
-			#include "ue2_uv_common.hlsl"
+			#include "ue2_uv_common.slangh"
 
 			float4 SampleProjectorTexture( Texture2D tex, float2 uv, uint slot )
 			{
@@ -132,8 +133,8 @@ PS
 				return g_tDecalGraphData.Load( int3( row % 256, row / 256, 0 ) );
 			}
 
-			#include "ue2_uv_common.hlsl"
-			#include "ue2_material_graph.hlsl"
+			#include "ue2_uv_common.slangh"
+			#include "ue2_material_graph.slangh"
 		#endif
 	#endif
 
@@ -194,7 +195,7 @@ PS
 		#else
 			float3 rgb = SrgbGammaToLinear( decal.rgb );
 			#if S_PROJECTOR_BLEND == 0
-				if ( g_bFogEnabled ) rgb = Fog::Apply( i.vPositionWs, i.vPositionPs.xy, rgb );
+				if ( g_bFogEnabled ) rgb = ApplyUeFog( i.vPositionWs, i.vPositionPs.xy, rgb );
 				return float4( rgb, coverage );
 			#else
 				return float4( rgb * coverage * fog, 0.0 );

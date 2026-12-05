@@ -5,7 +5,7 @@ HEADER
 
 FEATURES
 {
-	#include "common/features.hlsl"
+	#include "sbox/common_features.slangh"
 	Feature( F_BLEND_MODE, 0..4 ( 0="AlphaBlend", 1="Translucent", 2="Brighten", 3="Modulate", 4="Darken" ), "Blending" );
 }
 
@@ -18,7 +18,7 @@ COMMON
 {
 	#define S_TRANSLUCENT 1
 	#define CUSTOM_MATERIAL_INPUTS
-	#include "common/shared.hlsl"
+	#include "sbox/shared.slangh"
 }
 
 struct VS_INPUT
@@ -89,7 +89,8 @@ PS
 		RenderState( DstBlend, INV_SRC_COLOR );
 	#endif
 
-	#include "common/pixel.hlsl"
+	#include "sbox/pixel.slangh"
+	#include "ue2_fog.slangh"
 
 	SamplerState g_sClamp < Filter( BILINEAR ); AddressU( CLAMP ); AddressV( CLAMP ); >;
 	SamplerState g_sWrap < Filter( BILINEAR ); AddressU( WRAP ); AddressV( WRAP ); >;
@@ -128,7 +129,7 @@ PS
 			float3 rgb = tex.rgb * tintRgb;
 			float alpha = tex.a * tintA;
 			if ( g_bFogEnabled )
-				rgb = Fog::Apply( i.vPositionWs, i.vPositionPs.xy, rgb );
+				rgb = ApplyUeFog( i.vPositionWs, i.vPositionPs.xy, rgb );
 			return float4( rgb, alpha );
 		#elif S_BLEND_MODE == 1
 			// Boost linear HDR emission to match UE2 gamma-space PTDS_Translucent fire brightness

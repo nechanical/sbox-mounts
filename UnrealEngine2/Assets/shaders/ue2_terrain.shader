@@ -5,7 +5,7 @@ HEADER
 
 FEATURES
 {
-	#include "common/features.hlsl"
+	#include "sbox/common_features.slangh"
 }
 
 MODES
@@ -17,24 +17,24 @@ MODES
 COMMON
 {
 	#define CUSTOM_MATERIAL_INPUTS
-	#include "common/shared.hlsl"
+	#include "sbox/shared.slangh"
 }
 
 struct VertexInput
 {
-	#include "common/vertexinput.hlsl"
+	#include "sbox/common_vertex_input.slangh"
 	float4 vColor : COLOR0 < Semantic( Color ); >;
 };
 
 struct PixelInput
 {
-	#include "common/pixelinput.hlsl"
+	#include "sbox/common_pixel_input.slangh"
 	float3 vTerrainPositionOs : TEXCOORD8;
 };
 
 VS
 {
-	#include "common/vertex.hlsl"
+	#include "sbox/vertex.slangh"
 
 	PixelInput MainVs( VertexInput v )
 	{
@@ -47,7 +47,8 @@ VS
 
 PS
 {
-	#include "common/pixel.hlsl"
+	#include "sbox/pixel.slangh"
+	#include "ue2_fog.slangh"
 
 	SamplerState g_sTerrainWrap < Filter( ANISO ); AddressU( WRAP ); AddressV( WRAP ); >;
 	SamplerState g_sSplatClamp < Filter( BILINEAR ); AddressU( CLAMP ); AddressV( CLAMP ); >;
@@ -170,6 +171,6 @@ PS
 			m.Emission = 0.0;
 		}
 
-		return ShadingModelStandard::Shade( i, m );
+		return ShadeUeStandard( i, m, true );
 	}
 }

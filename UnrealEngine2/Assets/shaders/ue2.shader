@@ -5,7 +5,7 @@ HEADER
 
 FEATURES
 {
-	#include "common/features.hlsl"
+	#include "sbox/common_features.slangh"
 	Feature( F_ALPHA_TEST, 0..1, "Translucent" );
 	Feature( F_TRANSLUCENT, 0..1, "Translucent" );
 	Feature( F_MODULATE_BLEND, 0..3 ( 0="Off", 1="Modulate 2x", 2="Darken", 3="Alpha Modulate" ), "Blending" );
@@ -38,12 +38,12 @@ COMMON
 	#if S_BAKED_LIGHTING == 1
 		#define S_UV2 1
 	#endif
-	#include "common/shared.hlsl"
+	#include "sbox/shared.slangh"
 }
 
 struct VertexInput
 {
-	#include "common/vertexinput.hlsl"
+	#include "sbox/common_vertex_input.slangh"
 	#if S_BAKED_LIGHTING == 2
 		float4 vColor : COLOR0 < Semantic( Color ); >;
 	#endif
@@ -51,15 +51,15 @@ struct VertexInput
 
 struct PixelInput
 {
-	#include "common/pixelinput.hlsl"
+	#include "sbox/common_pixel_input.slangh"
 };
 
 VS
 {
 	StaticCombo( S_UE_SKEL_SCALE, F_UE_SKEL_SCALE, Sys( ALL ) );
-	#include "common/vertex.hlsl"
+	#include "sbox/vertex.slangh"
 	#if S_UE_SKEL_SCALE && D_CS_VERTEX_ANIMATION
-		#include "ue2_skeletal.hlsl"
+		#include "ue2_skeletal.slangh"
 	#endif
 
 	PixelInput MainVs( VertexInput v )
@@ -125,7 +125,7 @@ PS
 		RenderState( DstBlendAlpha, ONE );
 	#endif
 
-	#include "common/pixel.hlsl"
+	#include "sbox/pixel.slangh"
 
 	BoolAttribute( renderbackfaces, F_RENDER_BACKFACES != 0 );
 	BoolAttribute( alphatest, F_ALPHA_TEST != 0 );
@@ -173,6 +173,9 @@ PS
 	float g_flHasSelfIllumMask < Default( 0.0 ); >;
 	float g_flUnlit < Default( 0.0 ); >;
 	float g_flAmbientGlow < Default( 0.0 ); >;
+	bool g_bUeNoFog < Attribute( "UeNoFog" ); Default( 0 ); >;
+
+	#include "ue2_fog.slangh"
 
 	#if S_MATERIAL_GRAPH
 		CreateInputTexture2D( UeGraphData, Linear, 32, "None", "_graph", ",0/,0/0", Default4( 0, 0, 0, 0 ) );
@@ -192,10 +195,10 @@ PS
 		}
 	#endif
 
-	#include "ue2_uv_common.hlsl"
+	#include "ue2_uv_common.slangh"
 
 	#if S_MATERIAL_GRAPH
-		#include "ue2_material_graph.hlsl"
+		#include "ue2_material_graph.slangh"
 	#else
 		float4 SampleUeTexture( Texture2D tex, float2 uv, uint slot )
 		{
@@ -332,14 +335,14 @@ PS
 			float3 factor = saturate( col.rgb + emission );
 			#if S_MODULATE_BLEND == 3
 				factor = SrgbGammaToLinear( factor );
-				if ( g_bFogEnabled )
+				if ( g_bFogEnabled && !g_bUeNoFog )
 				{
 					float fogT = Fog::Transmittance( i.vPositionWithOffsetWs + g_vHighPrecisionLightingOffsetWs.xyz, i.vPositionSs.xy );
 					factor *= fogT;
 					alpha *= fogT;
 				}
 			#else
-				if ( g_bFogEnabled )
+				if ( g_bFogEnabled && !g_bUeNoFog )
 				{
 					float neutral = S_MODULATE_BLEND == 1 ? 0.5 : 0.0;
 					factor = lerp( neutral.xxx, factor, Fog::Transmittance( i.vPositionWithOffsetWs + g_vHighPrecisionLightingOffsetWs.xyz, i.vPositionSs.xy ) );
@@ -372,7 +375,7 @@ PS
 			#endif
 		}
 
-		return ShadingModelStandard::Shade( i, m );
+		return ShadeUeStandard( i, m, !g_bUeNoFog );
 		#endif
 	}
 }
