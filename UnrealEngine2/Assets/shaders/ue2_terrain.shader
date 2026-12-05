@@ -1,24 +1,13 @@
-HEADER
-{
-	Description = "Unreal Engine 2 / Killing Floor 1 multi-layer terrain alpha splat";
-}
+// Unreal Engine 2 / Killing Floor 1 multi-layer terrain alpha splat (native Slang standalone pass module).
+#include "sbox/pass.slangh"
 
-FEATURES
-{
-	#include "sbox/common_features.slangh"
-}
+Mode( Forward );
+Mode( Depth, S_MODE_DEPTH );
 
-MODES
-{
-	Forward();
-	Depth( S_MODE_DEPTH );
-}
+#include "sbox/common_features.slangh"
 
-COMMON
-{
-	#define CUSTOM_MATERIAL_INPUTS
-	#include "sbox/shared.slangh"
-}
+#define CUSTOM_MATERIAL_INPUTS
+#include "sbox/shared.slangh"
 
 struct VertexInput
 {
@@ -32,21 +21,19 @@ struct PixelInput
 	float3 vTerrainPositionOs : TEXCOORD8;
 };
 
-VS
-{
+#if ( PROGRAM == VFX_PROGRAM_VS )
 	#include "sbox/vertex.slangh"
 
-	PixelInput MainVs( VertexInput v )
+	[shader( "vertex" )] PixelInput MainVs( VertexInput v )
 	{
 		PixelInput i = ProcessVertex( v );
 		i.vTerrainPositionOs = v.vPositionOs;
 		i.vVertexColor = v.vColor;
 		return FinalizeVertex( i );
 	}
-}
+#endif // VS
 
-PS
-{
+#if ( PROGRAM == VFX_PROGRAM_PS )
 	#include "sbox/pixel.slangh"
 	#include "ue2_fog.slangh"
 
@@ -102,8 +89,12 @@ PS
 		return float2( dot( position, u ), dot( position, v ) );
 	}
 
-	float4 MainPs( PixelInput i ) : SV_Target0
+	[shader( "pixel" )] float4 MainPs( PixelInput i ) : SV_Target0
 	{
+		#if S_MODE_DEPTH
+			return float4( 0, 0, 0, 1 );
+		#endif
+
 		Material m = Material::Init();
 
 		float4 layerPosition = float4( i.vTerrainPositionOs, 1.0 );
@@ -173,4 +164,4 @@ PS
 
 		return ShadeUeStandard( i, m, true );
 	}
-}
+#endif // PS

@@ -1,26 +1,15 @@
-HEADER
-{
-	Description = "Unreal Engine 2 projected decals";
-}
+// Unreal Engine 2 projected decals (native Slang standalone pass module).
+#include "sbox/pass.slangh"
 
-FEATURES
-{
-	#include "sbox/common_features.slangh"
-	Feature( F_PROJECTOR_BLEND, 0..3 ( 0="Alpha", 1="Modulate", 2="Add", 3="Modulated Add" ), "Blending" );
-	Feature( F_PROJECTOR_SOURCE, 0..2 ( 0="Texture", 1="UvTransform", 2="MaterialGraph" ), "Source" );
-}
+Mode( Forward );
 
-MODES
-{
-	Forward();
-}
+#include "sbox/common_features.slangh"
+Feature( F_PROJECTOR_BLEND, 0..3 ( 0="Alpha", 1="Modulate", 2="Add", 3="Modulated Add" ), "Blending" );
+Feature( F_PROJECTOR_SOURCE, 0..2 ( 0="Texture", 1="UvTransform", 2="MaterialGraph" ), "Source" );
 
-COMMON
-{
-	#define S_TRANSLUCENT 1
-	#define CUSTOM_MATERIAL_INPUTS
-	#include "sbox/shared.slangh"
-}
+#define S_TRANSLUCENT 1
+#define CUSTOM_MATERIAL_INPUTS
+#include "sbox/shared.slangh"
 
 struct VS_INPUT
 {
@@ -35,9 +24,8 @@ struct PS_INPUT
 	float4 vProjectorPosition : TEXCOORD1;
 };
 
-VS
-{
-	PS_INPUT MainVs( VS_INPUT i )
+#if ( PROGRAM == VFX_PROGRAM_VS )
+	[shader( "vertex" )] PS_INPUT MainVs( VS_INPUT i )
 	{
 		PS_INPUT o;
 		o.vPositionWs = i.vPositionWs;
@@ -45,10 +33,9 @@ VS
 		o.vProjectorPosition = i.vProjectorPosition;
 		return o;
 	}
-}
+#endif // VS
 
-PS
-{
+#if ( PROGRAM == VFX_PROGRAM_PS )
 	StaticCombo( S_PROJECTOR_BLEND, F_PROJECTOR_BLEND, Sys( ALL ) );
 	StaticCombo( S_PROJECTOR_SOURCE, F_PROJECTOR_SOURCE, Sys( ALL ) );
 	#define BLEND_MODE_ALREADY_SET
@@ -138,7 +125,7 @@ PS
 		#endif
 	#endif
 
-	float4 MainPs( PS_INPUT i ) : SV_Target0
+	[shader( "pixel" )] float4 MainPs( PS_INPUT i ) : SV_Target0
 	{
 		// The clipper uses the same cross-section. Divide at the pixel for perspective-correct UVs.
 		float depth = i.vProjectorPosition.x;
@@ -202,4 +189,4 @@ PS
 			#endif
 		#endif
 	}
-}
+#endif // PS

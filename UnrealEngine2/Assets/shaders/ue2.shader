@@ -1,45 +1,29 @@
-HEADER
-{
-	Description = "Unreal Engine 2 / Killing Floor 1 material";
-}
+// Unreal Engine 2 / Killing Floor 1 material (native Slang standalone pass module).
+#include "sbox/pass.slangh"
 
-FEATURES
-{
-	#include "sbox/common_features.slangh"
-	Feature( F_ALPHA_TEST, 0..1, "Translucent" );
-	Feature( F_TRANSLUCENT, 0..1, "Translucent" );
-	Feature( F_MODULATE_BLEND, 0..3 ( 0="Off", 1="Modulate 2x", 2="Darken", 3="Alpha Modulate" ), "Blending" );
-	Feature( F_NO_ZTEST, 0..1, "Rendering" );
-	Feature( F_UV_TRANSFORM, 0..1, "Texture Coordinates" );
-	Feature( F_MATERIAL_GRAPH, 0..1, "Material Graph" );
-	Feature( F_UE_SKEL_SCALE, 0..1, "Skeletal Mesh" );
-	Feature( F_BAKED_LIGHTING, 0..2 ( 0="Dynamic", 1="Lightmap", 2="Vertex Lighting" ), "Lighting" );
-	FeatureRule( Allow1( F_UV_TRANSFORM, F_MATERIAL_GRAPH ), "Material graphs carry per-input UV transforms" );
-	FeatureRule( Requires1( F_ADDITIVE_BLEND, F_TRANSLUCENT ), "Requires translucency" );
-	FeatureRule( Requires1( F_MODULATE_BLEND, F_TRANSLUCENT ), "Requires translucency" );
-	FeatureRule( Allow1( F_MODULATE_BLEND, F_ADDITIVE_BLEND ), "Select one blend mode" );
-	FeatureRule( Allow1( F_BAKED_LIGHTING, F_UE_SKEL_SCALE ), "Skeletal meshes are dynamically lit" );
-	FeatureRule( Allow1( F_BAKED_LIGHTING, F_MODULATE_BLEND ), "Modulate blend is unlit" );
-	FeatureRule( Allow1( F_BAKED_LIGHTING, F_ADDITIVE_BLEND ), "Additive blend is unlit" );
-	FeatureRule( Allow1( F_BAKED_LIGHTING, F_NO_ZTEST ), "ZTest-off overlays are unbaked" );
-}
+Mode( Forward );
+Mode( Depth, S_MODE_DEPTH );
 
-MODES
-{
-	Forward();
-	Depth( S_MODE_DEPTH );
-}
+#include "sbox/common_features.slangh"
+Feature( F_ALPHA_TEST, 0..1, "Translucent" );
+Feature( F_TRANSLUCENT, 0..1, "Translucent" );
+Feature( F_MODULATE_BLEND, 0..3 ( 0="Off", 1="Modulate 2x", 2="Darken", 3="Alpha Modulate" ), "Blending" );
+Feature( F_NO_ZTEST, 0..1, "Rendering" );
+Feature( F_UV_TRANSFORM, 0..1, "Texture Coordinates" );
+Feature( F_MATERIAL_GRAPH, 0..1, "Material Graph" );
+Feature( F_UE_SKEL_SCALE, 0..1, "Skeletal Mesh" );
+Feature( F_BAKED_LIGHTING, 0..2 ( 0="Dynamic", 1="Lightmap", 2="Vertex Lighting" ), "Lighting" );
+FeatureRule( Allow1( F_UV_TRANSFORM, F_MATERIAL_GRAPH ), "Material graphs carry per-input UV transforms" );
+FeatureRule( Requires1( F_ADDITIVE_BLEND, F_TRANSLUCENT ), "Requires translucency" );
+FeatureRule( Requires1( F_MODULATE_BLEND, F_TRANSLUCENT ), "Requires translucency" );
+FeatureRule( Allow1( F_MODULATE_BLEND, F_ADDITIVE_BLEND ), "Select one blend mode" );
+FeatureRule( Allow1( F_BAKED_LIGHTING, F_UE_SKEL_SCALE ), "Skeletal meshes are dynamically lit" );
+FeatureRule( Allow1( F_BAKED_LIGHTING, F_MODULATE_BLEND ), "Modulate blend is unlit" );
+FeatureRule( Allow1( F_BAKED_LIGHTING, F_ADDITIVE_BLEND ), "Additive blend is unlit" );
+FeatureRule( Allow1( F_BAKED_LIGHTING, F_NO_ZTEST ), "ZTest-off overlays are unbaked" );
 
-COMMON
-{
-	#define CUSTOM_MATERIAL_INPUTS
-	StaticCombo( S_RENDER_BACKFACES, F_RENDER_BACKFACES, Sys( ALL ) );
-	StaticCombo( S_BAKED_LIGHTING, F_BAKED_LIGHTING, Sys( ALL ) );
-	#if S_BAKED_LIGHTING == 1
-		#define S_UV2 1
-	#endif
-	#include "sbox/shared.slangh"
-}
+#define CUSTOM_MATERIAL_INPUTS
+#include "sbox/shared.slangh"
 
 struct VertexInput
 {
@@ -54,15 +38,22 @@ struct PixelInput
 	#include "sbox/common_pixel_input.slangh"
 };
 
-VS
-{
+#if ( PROGRAM == VFX_PROGRAM_VS )
+	StaticCombo( S_BAKED_LIGHTING, F_BAKED_LIGHTING, Sys( ALL ) );
 	StaticCombo( S_UE_SKEL_SCALE, F_UE_SKEL_SCALE, Sys( ALL ) );
+	StaticComboRule( Allow1( S_BAKED_LIGHTING, S_UE_SKEL_SCALE ) );
+	// Borealis OfflineCombinations filters via DynamicComboRule (PassModule.Allows); mirror static rules
+	// so offline builds skip impossible feature combinations.
+	DynamicComboRule( Allow1( S_BAKED_LIGHTING, S_UE_SKEL_SCALE ) );
+	#if S_BAKED_LIGHTING == 1
+		#define S_UV2 1
+	#endif
 	#include "sbox/vertex.slangh"
 	#if S_UE_SKEL_SCALE && D_CS_VERTEX_ANIMATION
 		#include "ue2_skeletal.slangh"
 	#endif
 
-	PixelInput MainVs( VertexInput v )
+	[shader( "vertex" )] PixelInput MainVs( VertexInput v )
 	{
 		PixelInput i = ProcessVertex( v );
 		#if S_UE_SKEL_SCALE && D_CS_VERTEX_ANIMATION
@@ -70,36 +61,44 @@ VS
 		#endif
 		#if S_BAKED_LIGHTING == 1
 			i.vTextureCoords.zw = v.vTexCoord2;
+			i.vVertexColor.a = 1.0;
 		#elif S_BAKED_LIGHTING == 2
-			i.vVertexColor = v.vColor;
+			i.vVertexColor = float4( v.vColor.rgb, 2.0 );
+		#else
+			i.vVertexColor.a = 0.0;
 		#endif
 		return FinalizeVertex( i );
 	}
-}
+#endif // VS
 
-PS
-{
+#if ( PROGRAM == VFX_PROGRAM_PS )
 	// KF1 uses a hard byte comparison in both passes. The standard S_ALPHA_TEST
 	// path remaps opacity for alpha-to-coverage, including on translucent leaves.
+	StaticCombo( S_RENDER_BACKFACES, F_RENDER_BACKFACES, Sys( ALL ) );
 	StaticCombo( S_UE_ALPHA_TEST, F_ALPHA_TEST, Sys( ALL ) );
 	StaticCombo( S_TRANSLUCENT, F_TRANSLUCENT, Sys( ALL ) );
 	StaticCombo( S_ADDITIVE_BLEND, F_ADDITIVE_BLEND, Sys( ALL ) );
 	StaticCombo( S_MODULATE_BLEND, F_MODULATE_BLEND, Sys( ALL ) );
 	StaticCombo( S_NO_ZTEST, F_NO_ZTEST, Sys( ALL ) );
-	StaticCombo( S_UV_TRANSFORM, F_UV_TRANSFORM, Sys( ALL ) );
 	StaticCombo( S_MATERIAL_GRAPH, F_MATERIAL_GRAPH, Sys( ALL ) );
 
-	StaticComboRule( Allow1( S_UV_TRANSFORM, S_MATERIAL_GRAPH ) );
 	StaticComboRule( Allow1( S_MODULATE_BLEND, S_ADDITIVE_BLEND ) );
-	StaticComboRule( Allow1( S_BAKED_LIGHTING, S_MODULATE_BLEND ) );
-	StaticComboRule( Allow1( S_BAKED_LIGHTING, S_ADDITIVE_BLEND ) );
-	StaticComboRule( Allow1( S_BAKED_LIGHTING, S_NO_ZTEST ) );
 	StaticComboRule( Allow1( S_MODE_DEPTH, S_TRANSLUCENT ) );
 	StaticComboRule( Allow1( S_MODE_DEPTH, S_ADDITIVE_BLEND ) );
 	StaticComboRule( Allow1( S_MODE_DEPTH, S_MODULATE_BLEND ) );
 	StaticComboRule( Allow1( S_MODE_DEPTH, S_NO_ZTEST ) );
 	StaticComboRule( Requires1( S_ADDITIVE_BLEND, S_TRANSLUCENT ) );
 	StaticComboRule( Requires1( S_MODULATE_BLEND, S_TRANSLUCENT ) );
+
+	// Mirror static rules as DynamicComboRule so Borealis SlangCompiler.OfflineCombinations
+	// prunes impossible combinations instead of compiling all raw Cartesian permutations.
+	DynamicComboRule( Allow1( S_MODULATE_BLEND, S_ADDITIVE_BLEND ) );
+	DynamicComboRule( Allow1( S_MODE_DEPTH, S_TRANSLUCENT ) );
+	DynamicComboRule( Allow1( S_MODE_DEPTH, S_ADDITIVE_BLEND ) );
+	DynamicComboRule( Allow1( S_MODE_DEPTH, S_MODULATE_BLEND ) );
+	DynamicComboRule( Allow1( S_MODE_DEPTH, S_NO_ZTEST ) );
+	DynamicComboRule( Requires1( S_ADDITIVE_BLEND, S_TRANSLUCENT ) );
+	DynamicComboRule( Requires1( S_MODULATE_BLEND, S_TRANSLUCENT ) );
 
 	#if S_NO_ZTEST
 		#define DEPTH_STATE_ALREADY_SET
@@ -136,10 +135,8 @@ PS
 	SamplerState g_sUeClampClamp < Filter( ANISO ); AddressU( CLAMP ); AddressV( CLAMP ); >;
 	SamplerState g_sLmClamp < Filter( BILINEAR ); AddressU( CLAMP ); AddressV( CLAMP ); >;
 
-	#if S_BAKED_LIGHTING == 1
-		CreateInputTexture2D( UeLightMap, Linear, 8, "None", "_lightmap", ",0/,0/0", Default4( 0.5, 0.5, 0.5, 1.0 ) );
-		Texture2D g_tLightMap < Channel( RGBA, Box( UeLightMap ), Linear ); OutputFormat( RGBA8888 ); SrgbRead( false ); >;
-	#endif
+	CreateInputTexture2D( UeLightMap, Linear, 8, "None", "_lightmap", ",0/,0/0", Default4( 0.5, 0.5, 0.5, 1.0 ) );
+	Texture2D g_tLightMap < Channel( RGBA, Box( UeLightMap ), Linear ); OutputFormat( RGBA8888 ); SrgbRead( false ); >;
 
 	CreateInputTexture2D( UeColor, Srgb, 8, "None", "_color", ",0/,0/0", Default4( 1.0, 1.0, 1.0, 1.0 ) );
 	CreateInputTexture2D( UeColor2, Srgb, 8, "None", "_color", ",0/,0/0", Default4( 1.0, 1.0, 1.0, 1.0 ) );
@@ -185,7 +182,8 @@ PS
 		{
 			return g_tUeGraphData.Load( int3( row % 256, row / 256, 0 ) );
 		}
-	#elif S_UV_TRANSFORM
+	#else
+		#define S_UV_TRANSFORM 1
 		CreateInputTexture2D( UeUvTransforms, Linear, 32, "None", "_uvtransforms", ",0/,0/0", Default4( 0, 0, 0, 0 ) );
 		Texture2D g_tUeUvTransforms < Channel( RGBA, Box( UeUvTransforms ), Linear ); OutputFormat( RGBA32323232F ); SrgbRead( false ); >;
 
@@ -202,11 +200,14 @@ PS
 	#else
 		float4 SampleUeTexture( Texture2D tex, float2 uv, uint slot )
 		{
-			#if S_UV_TRANSFORM
+			uint uvW, uvH;
+			g_tUeUvTransforms.GetDimensions( uvW, uvH );
+			if ( uvW > 1 )
+			{
 				uint2 range = (uint2)UeUvRow( slot ).xy;
 				for ( uint row = range.x; row < range.y; row += 4 )
 					uv = TransformUeUv( uv, row );
-			#endif
+			}
 			return SampleClamped( tex, uv, ( (uint)g_flClampMode >> ( 2 * slot ) ) & 3 );
 		}
 	#endif
@@ -280,8 +281,12 @@ PS
 		return surface;
 	}
 
-	float4 MainPs( PixelInput i ) : SV_Target0
+	[shader( "pixel" )] float4 MainPs( PixelInput i ) : SV_Target0
 	{
+		#if S_MODE_DEPTH && !S_UE_ALPHA_TEST
+			return float4( 0, 0, 0, 1 );
+		#endif
+
 		Material m = Material::Init();
 		float2 uv = i.vTextureCoords.xy;
 		float3 normal = normalize( i.vNormalWs );
@@ -358,24 +363,24 @@ PS
 		}
 		else
 		{
-			#if S_BAKED_LIGHTING == 1
-				float3 bakedGamma = g_tLightMap.Sample( g_sLmClamp, i.vTextureCoords.zw ).rgb;
-				float3 albedoGamma = SrgbLinearToGamma( saturate( col.rgb ) );
-				float3 bakedLinear = SrgbGammaToLinear( saturate( albedoGamma * ( bakedGamma * 2.0 ) ) );
-				m.Emission = bakedLinear + emission + col.rgb * g_flAmbientGlow;
-				m.AmbientOcclusion = 0.0;
-			#elif S_BAKED_LIGHTING == 2
+			// VS encodes S_BAKED_LIGHTING (0=Dynamic, 1=Lightmap, 2=VertexColor) uniformly per draw in i.vVertexColor.a.
+			if ( i.vVertexColor.a > 0.5 )
+			{
 				float3 bakedGamma = i.vVertexColor.rgb;
+				if ( i.vVertexColor.a < 1.5 )
+					bakedGamma = g_tLightMap.Sample( g_sLmClamp, i.vTextureCoords.zw ).rgb;
 				float3 albedoGamma = SrgbLinearToGamma( saturate( col.rgb ) );
 				float3 bakedLinear = SrgbGammaToLinear( saturate( albedoGamma * ( bakedGamma * 2.0 ) ) );
 				m.Emission = bakedLinear + emission + col.rgb * g_flAmbientGlow;
 				m.AmbientOcclusion = 0.0;
-			#else
+			}
+			else
+			{
 				m.Emission = emission + col.rgb * g_flAmbientGlow;
-			#endif
+			}
 		}
 
 		return ShadeUeStandard( i, m, !g_bUeNoFog );
 		#endif
 	}
-}
+#endif // PS

@@ -1,25 +1,14 @@
-HEADER
-{
-	Description = "Unreal Engine 2 / Killing Floor 1 map particle emitter";
-}
+// Unreal Engine 2 / Killing Floor 1 map particle emitter (native Slang standalone pass module).
+#include "sbox/pass.slangh"
 
-FEATURES
-{
-	#include "sbox/common_features.slangh"
-	Feature( F_BLEND_MODE, 0..4 ( 0="AlphaBlend", 1="Translucent", 2="Brighten", 3="Modulate", 4="Darken" ), "Blending" );
-}
+Mode( Forward );
 
-MODES
-{
-	Forward();
-}
+#include "sbox/common_features.slangh"
+Feature( F_BLEND_MODE, 0..4 ( 0="AlphaBlend", 1="Translucent", 2="Brighten", 3="Modulate", 4="Darken" ), "Blending" );
 
-COMMON
-{
-	#define S_TRANSLUCENT 1
-	#define CUSTOM_MATERIAL_INPUTS
-	#include "sbox/shared.slangh"
-}
+#define S_TRANSLUCENT 1
+#define CUSTOM_MATERIAL_INPUTS
+#include "sbox/shared.slangh"
 
 struct VS_INPUT
 {
@@ -38,9 +27,8 @@ struct PS_INPUT
 	float2 vExtra : TEXCOORD3; // x = crossfade blend, y = depth feather distance
 };
 
-VS
-{
-	PS_INPUT MainVs( VS_INPUT v )
+#if ( PROGRAM == VFX_PROGRAM_VS )
+	[shader( "vertex" )] PS_INPUT MainVs( VS_INPUT v )
 	{
 		PS_INPUT o;
 		o.vPositionPs = Position3WsToPs( v.vPosWs );
@@ -50,10 +38,9 @@ VS
 		o.vExtra = v.vExtra.xy;
 		return o;
 	}
-}
+#endif // VS
 
-PS
-{
+#if ( PROGRAM == VFX_PROGRAM_PS )
 	StaticCombo( S_BLEND_MODE, F_BLEND_MODE, Sys( ALL ) );
 
 	#define BLEND_MODE_ALREADY_SET
@@ -101,7 +88,7 @@ PS
 	#endif
 	bool g_bTiledBeam < Attribute( "TiledBeam" ); Default( 0 ); >;
 
-	float4 MainPs( PS_INPUT i ) : SV_Target0
+	[shader( "pixel" )] float4 MainPs( PS_INPUT i ) : SV_Target0
 	{
 		float4 tex = g_bTiledBeam ? g_tColor.Sample( g_sWrap, i.vUv.xy ) : g_tColor.Sample( g_sClamp, i.vUv.xy );
 		if ( i.vExtra.x > 0.001 )
@@ -146,4 +133,4 @@ PS
 			return float4( rgb, 1.0 );
 		#endif
 	}
-}
+#endif // PS
