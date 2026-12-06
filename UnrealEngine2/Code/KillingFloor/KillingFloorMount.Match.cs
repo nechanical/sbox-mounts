@@ -188,8 +188,6 @@ public sealed partial class KillingFloorMount
 			collection.SetField( key, UeValue.FromArray( waves ) );
 		}
 
-		var defaultRules = vm.CreateObject( loader.FindClass( "KFMod.KFLevelRules" ), "KFLevelRules0" );
-		vm.Game.SetField( "KFLRules", UeValue.FromObject( defaultRules ) );
 		vm.Game.SetField( "StandardMonsterSquads", UeValue.FromArray( standard ) );
 		vm.Game.SetField( "MonsterCollection", UeValue.FromObject( collection ) );
 		vm.Game.SetField( "StandardMonsterClasses", UeValue.FromArray( new UeArray( EmptyMonster ) ) );
@@ -269,14 +267,28 @@ public sealed partial class KillingFloorMount
 			}
 		}
 
-		string[] shopItems = [];
+		var shopSet = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
 		if ( vm.Game.GetField( "KFLRules" ).AsObject is { Destroyed: false } activeRules )
 		{
 			if ( spawnedShopItems.TryGetValue( activeRules, out var indexed ) )
-				shopItems = indexed;
+				shopSet.UnionWith( indexed );
 			else if ( activeRules.Class != null && _levelRuleItems.TryGetValue( activeRules.Class.QualifiedName, out var byClass ) )
-				shopItems = byClass;
+				shopSet.UnionWith( byClass );
+
+			foreach ( var (fieldName, fieldVal) in activeRules.Fields )
+			{
+				if ( !fieldName.EndsWith( "ItemForSale", StringComparison.OrdinalIgnoreCase )
+					|| fieldName.Equals( "FaveItemForSale", StringComparison.OrdinalIgnoreCase ) ) continue;
+				if ( fieldVal.AsArray is not { } arr ) continue;
+				foreach ( var item in arr.Items )
+				{
+					string clsName = item.AsClass?.QualifiedName ?? item.AsString();
+					if ( !string.IsNullOrEmpty( clsName ) && !clsName.Equals( "None", StringComparison.OrdinalIgnoreCase ) )
+						shopSet.Add( clsName );
+				}
+			}
 		}
+		string[] shopItems = shopSet.ToArray();
 
 		var result = new Dictionary<string, string[]>
 		{

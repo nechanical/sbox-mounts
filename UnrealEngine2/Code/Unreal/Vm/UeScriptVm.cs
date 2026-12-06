@@ -53,15 +53,23 @@ public sealed class UeScriptVm
 
 		var levelCls = Loader.FindClass( "Engine.LevelInfo" );
 		var gameCls = Loader.FindClass( "KFMod.KFGameType" );
+		var rulesCls = Loader.FindClass( "KFMod.KFLevelRules" );
 		Game = CreateObject( gameCls, "KFGameType0" );
 		Level = CreateObject( levelCls, "LevelInfo0" );
+		var levelRules = CreateObject( rulesCls, "KFLevelRules0" );
+		foreach ( var arrName in new[] { "ItemForSale", "MediItemForSale", "SuppItemForSale", "ShrpItemForSale", "CommItemForSale", "BersItemForSale", "FireItemForSale", "DemoItemForSale", "NeutItemForSale" } )
+			if ( !levelRules.Fields.ContainsKey( arrName ) )
+				levelRules.SetField( arrName, UeValue.FromArray( new UeArray( () => UeValue.Null ) ) );
 		Level.SetField( "Game", UeValue.FromObject( Game ) );
 		Level.SetField( "NetMode", UeValue.FromInt( netMode ) );
 		Level.SetField( "TimeSeconds", UeValue.FromFloat( 0f ) );
 		Level.SetField( "bStartup", UeValue.True );
 		Game.SetField( "Level", UeValue.FromObject( Level ) );
+		Game.SetField( "KFLRules", UeValue.FromObject( levelRules ) );
+		levelRules.SetField( "Level", UeValue.FromObject( Level ) );
 		Actors.Add( Level );
 		Actors.Add( Game );
+		Actors.Add( levelRules );
 	}
 
 	public UeObject CreateObject( UeClass cls, string name = null, UeObject outer = null )
@@ -470,13 +478,13 @@ public sealed class UeScriptVm
 
 			if ( fn.IsNative )
 			{
+				if ( UeScriptNatives.TryInvokeBuiltinMethod( this, target, fn.Name, args, out var nativeRes ) )
+					return nativeRes;
 				if ( fn.NativeIndex != 0 )
 				{
 					var frame = new UeFrame( this, target );
 					return UeScriptNatives.InvokeEvaluated( frame, target, fn.NativeIndex, args ).Value;
 				}
-				if ( UeScriptNatives.TryInvokeBuiltinMethod( this, target, fn.Name, args, out var nativeRes ) )
-					return nativeRes;
 				return HostCallback( fn.Name, target, args );
 			}
 
@@ -489,6 +497,17 @@ public sealed class UeScriptVm
 			}
 
 			var body = UeScriptCompiler.CompileFunction( fn );
+			if ( fn.IsNative )
+			{
+				if ( UeScriptNatives.TryInvokeBuiltinMethod( this, target, fn.Name, args, out var nativeRes ) )
+					return nativeRes;
+				if ( fn.NativeIndex != 0 )
+				{
+					var frame = new UeFrame( this, target );
+					return UeScriptNatives.InvokeEvaluated( frame, target, fn.NativeIndex, args ).Value;
+				}
+				return HostCallback( fn.Name, target, args );
+			}
 			if ( body == null || body.Instructions.Length == 0 )
 			{
 				if ( UeScriptNatives.TryInvokeBuiltinMethod( this, target, fn.Name, args, out var emptyRes ) )

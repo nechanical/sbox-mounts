@@ -563,6 +563,8 @@ internal sealed class UeScriptCompiler
 				return f =>
 				{
 					var val = expr( f ).Value;
+					if ( val.Kind == UeValueKind.Class && (targetName.Equals( "Class", StringComparison.OrdinalIgnoreCase ) || targetName.Equals( "Object", StringComparison.OrdinalIgnoreCase )) )
+						return new UeSlot( val );
 					var obj = val.AsObject;
 					if ( obj != null && obj.IsA( targetName ) ) return new UeSlot( val );
 					return new UeSlot( UeValue.Null );

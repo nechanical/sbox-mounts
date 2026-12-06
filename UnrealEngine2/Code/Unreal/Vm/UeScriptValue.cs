@@ -190,10 +190,10 @@ public readonly struct UeValue
 	public bool EqualsUe( UeValue other )
 	{
 		if ( IsNone && other.IsNone ) return true;
-		if ( Kind == UeValueKind.Class && other.Kind == UeValueKind.Class )
+		if ( Kind == UeValueKind.Class || other.Kind == UeValueKind.Class )
 			return string.Equals( AsClass?.QualifiedName, other.AsClass?.QualifiedName, StringComparison.OrdinalIgnoreCase );
-		if ( Kind == UeValueKind.Object && other.Kind == UeValueKind.Object )
-			return ReferenceEquals( RefVal, other.RefVal );
+		if ( Kind == UeValueKind.Object || other.Kind == UeValueKind.Object )
+			return ReferenceEquals( AsObject, other.AsObject );
 		if ( Kind == UeValueKind.Name || other.Kind == UeValueKind.Name )
 			return string.Equals( AsName(), other.AsName(), StringComparison.OrdinalIgnoreCase );
 		if ( Kind == UeValueKind.String || other.Kind == UeValueKind.String )
