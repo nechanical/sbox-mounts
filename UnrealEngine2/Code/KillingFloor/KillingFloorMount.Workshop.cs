@@ -258,6 +258,26 @@ public sealed partial class KillingFloorMount
 				row["FireSound"] = sound;
 			if ( props.Find( "TraderInfoTexture" ) is { } tex && TryGetTextureMountPath( tex.SourcePackage.ResolveRef( tex.IntValue ), out var icon ) )
 				row["TraderImage"] = icon;
+			if ( props.Find( "bHasScope" ) is { Type: UnrealPropertyType.Bool } hasScope )
+				row["HasScope"] = hasScope.BoolValue.ToString();
+			foreach ( var scopeProp in props )
+			{
+				if ( scopeProp.ArrayIndex != 0 ) continue;
+				UnrealObjectRef scopeRef;
+				if ( scopeProp.Name.Equals( "ZoomMatRef", StringComparison.OrdinalIgnoreCase ) && scopeProp.StringValue is { Length: > 0 } zoomPath )
+					scopeRef = PathReference( zoomPath, "Material" );
+				else if ( scopeProp.Type == UnrealPropertyType.Object && scopeProp.IntValue != 0 &&
+					(scopeProp.Name.Equals( "ZoomMat", StringComparison.OrdinalIgnoreCase ) ||
+					 scopeProp.Name.Equals( "TexturedScopeTexture", StringComparison.OrdinalIgnoreCase )) )
+					scopeRef = scopeProp.SourcePackage.ResolveRef( scopeProp.IntValue );
+				else continue;
+
+				if ( TryGetMaterialTextureMountPath( scopeProp.SourcePackage, scopeRef, out var scopeTexture ) )
+				{
+					row["ScopeTexture"] = scopeTexture;
+					break;
+				}
+			}
 			var pickupClasses = RelatedClasses( props, "PickupClass" ).ToArray();
 			if ( pickupClasses.Length > 0 ) row["PickupClass"] = pickupClasses[0].Package.PackageName + "." + pickupClasses[0].Class.ObjectName;
 			var pickup = Defaults( pickupClasses, true );

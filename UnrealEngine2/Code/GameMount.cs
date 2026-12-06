@@ -961,6 +961,29 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		return false;
 	}
 
+	public bool TryGetMaterialTextureMountPath( UnrealPackage contextPkg, UnrealObjectRef nodeRef, out string mountPath, int depth = 0 )
+	{
+		mountPath = null;
+		if ( nodeRef.IsNull || depth > 8 ) return false;
+
+		var owner = nodeRef.OwnerPackage ?? contextPkg;
+		if ( !TryResolveObject( owner, nodeRef, ".utx", out var pkg, out var exp, classPredicate: IsMaterialOrTextureClass ) )
+			return false;
+
+		if ( IsTextureClass( exp.ClassName ) )
+			return TryGetTextureMountPath( pkg.ResolveRef( exp.Index + 1 ), out mountPath );
+
+		var info = UnrealTexture.ReadMaterial( pkg, exp );
+		if ( !info.DiffuseRef.IsNull && TryGetMaterialTextureMountPath( pkg, info.DiffuseRef, out mountPath, depth + 1 ) )
+			return true;
+		if ( !info.SelfIlluminationRef.IsNull && TryGetMaterialTextureMountPath( pkg, info.SelfIlluminationRef, out mountPath, depth + 1 ) )
+			return true;
+		if ( !info.FallbackRef.IsNull && TryGetMaterialTextureMountPath( pkg, info.FallbackRef, out mountPath, depth + 1 ) )
+			return true;
+
+		return false;
+	}
+
 	public bool TryGetMaterialMountPath( UnrealObjectRef matRef, out string mountPath )
 	{
 		mountPath = null;

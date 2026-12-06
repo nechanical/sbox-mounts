@@ -747,6 +747,10 @@ public sealed partial class MaterialLoader( string packageRelPath, string packag
 		if ( first == null && second == null && mask == null )
 			return null;
 
+		// In UE2's fixed-function pipeline, Stage 0 loads Material1 into CURRENT (including alpha),
+		// so a Combiner with Mask == None falls back to Material1's alpha rather than opaque white.
+		mask ??= first;
+
 		return new CombinerInput( first, second, mask,
 			new Vector4( (float)info.CombineOp, (float)info.AlphaOp, info.InvertMask ? 1f : 0f, info.ColorScale ) );
 	}
