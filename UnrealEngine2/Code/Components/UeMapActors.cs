@@ -110,6 +110,14 @@ public sealed class UePickupSpawn : UeMapActor
 
 public sealed class UeMapMarker : UeMapActor
 {
+	[Property] public string SequenceActions { get; set; }
+	[Property] public bool PawnlessSequence { get; set; }
+	[Property] public string ScriptPawnClass { get; set; }
+	[Property] public string AIScriptTag { get; set; }
+	[Property] public bool IsScriptCondition { get; set; }
+	[Property] public bool ConditionInitiallyEnabled { get; set; }
+	[Property] public bool ConditionToggles { get; set; }
+	[Property] public bool ConditionTriggerControlled { get; set; }
 	[Property] public string Url { get; set; }
 	[Property] public string TargetTag { get; set; }
 	[Property] public float CollisionRadius { get; set; }

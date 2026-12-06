@@ -149,6 +149,8 @@ public sealed record UnrealMapActor( string Name, string ClassName, List<UnrealP
 	public UnrealActorSpec Spec { get; init; }
 	/// <summary>The scene tag of the nearest listed class in this actor's lineage.</summary>
 	public string SceneTag { get; init; }
+	public string ScriptPawnClass { get; init; }
+	public UnrealExport Export { get; init; }
 	public string Tag => Properties.GetString( "Tag", ClassName );
 	public string Event => Properties.GetString( "Event", "" );
 	public string Group => Properties.GetString( "Group", "" );
@@ -195,6 +197,11 @@ public sealed class UnrealLightActor
 	public byte LightType { get; init; }
 	public byte LightEffect { get; init; }
 	public byte LightCone { get; init; }
+	public string TriggerMode { get; init; }
+	public string Tag { get; init; }
+	public float ChangeTime { get; init; }
+	public bool DelayFullOn { get; init; }
+	public bool InitiallyOn { get; init; }
 	public bool IsSpotlight => LightEffect is 8 or 12;
 	public int RegionZoneRef { get; init; }
 	public byte RegionZoneNumber { get; init; }
@@ -530,8 +537,14 @@ public static class UnrealLevel
 					positions.Add( actor.Location );
 				}
 				if ( cls.Kind == null ) continue;
-				actor = actor with { Spec = cls.Spec, SceneTag = cls.Spec?.Tag };
+				actor = actor with { Spec = cls.Spec, SceneTag = cls.Spec?.Tag, Export = exp };
 				cls.ApplyDefaults( actor.Properties );
+				var scriptTag = actor.Properties.GetString( "AIScriptTag" );
+				if ( !string.IsNullOrEmpty( scriptTag ) && !scriptTag.Equals( "None", StringComparison.OrdinalIgnoreCase ) )
+				{
+					var pawnClass = pkg.ResolveRef( exp.ClassIndex );
+					pointActors.Add( actor with { Spec = null, SceneTag = null, ScriptPawnClass = pawnClass.PackageName + "." + pawnClass.ObjectName } );
+				}
 				if ( ReadAmbientSoundActor( pkg, exp, reader, actor.Properties ) is { } sound ) ambientSounds.Add( sound );
 				if ( cls.Role is { } role )
 				{
@@ -569,7 +582,7 @@ public static class UnrealLevel
 
 					case UnrealActorKind.Light:
 					{
-						var light = ReadLightActor( pkg, exp, actor.Properties );
+						var light = ReadLightActor( pkg, exp, actor.Properties, cls.Spec.ClassName == "TriggerLight" );
 						if ( light != null ) lights.Add( light );
 						break;
 					}
@@ -1263,7 +1276,7 @@ public static class UnrealLevel
 		};
 	}
 
-	static UnrealLightActor ReadLightActor( UnrealPackage pkg, UnrealExport exp, List<UnrealProperty> props )
+	static UnrealLightActor ReadLightActor( UnrealPackage pkg, UnrealExport exp, List<UnrealProperty> props, bool triggered )
 	{
 		byte effect = (byte)props.GetInt( "LightEffect", exp.ClassName.Equals( "Spotlight", StringComparison.OrdinalIgnoreCase ) ? 12 : 0 );
 		bool isSun = exp.ClassName.Equals( "Sunlight", StringComparison.OrdinalIgnoreCase )
@@ -1286,6 +1299,11 @@ public static class UnrealLevel
 			IsDynamicLight = props.GetBool( "bDynamicLight" ),
 			LightType = (byte)props.GetInt( "LightType", 1 ),
 			LightEffect = effect,
+			TriggerMode = triggered ? props.GetString( "InitialState" )?.ToLowerInvariant() : null,
+			Tag = props.GetString( "Tag", exp.ClassName ),
+			InitiallyOn = props.GetBool( "bInitiallyOn" ),
+			ChangeTime = props.GetFloat( "ChangeTime" ),
+			DelayFullOn = props.GetBool( "bDelayFullOn" ),
 			LightCone = (byte)props.GetInt( "LightCone", 128 ),
 			RegionZoneRef = regionZoneRef,
 			RegionZoneNumber = regionZoneNum

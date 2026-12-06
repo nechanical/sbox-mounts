@@ -79,7 +79,7 @@ public sealed partial class MapLoader : SceneLoader<UnrealEngine2Mount>
 		BuildStaticMeshes( pkg, level.StaticMeshes, level.SkyZone, onlySkyZone: false, parent: null, meshReceivers, ambientSoundOwners, probeSamples, parsedStaticMeshes );
 		BuildBlockingVolumes( pkg, level.BlockingVolumes );
 		BuildGameplayVolumes( pkg, level.GameplayVolumes, level.PlayerStarts, level.CheckpointSources );
-		BuildPointActors( level.PointActors, level.LevelMusic );
+		BuildPointActors( pkg, level.PointActors, level.LevelMusic, level.BeamTargets );
 		BuildEmitters( pkg, level.Emitters, level.BeamTargets, level.SkyZone, onlySkyZone: false, parent: null );
 		BuildProjectors( pkg, level.Projectors, level.SkyZone, level.WorldBsp, terrainReceivers, meshReceivers, parsedStaticMeshes );
 		BuildLights( level, probeSamples );

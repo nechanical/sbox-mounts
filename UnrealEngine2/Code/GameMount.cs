@@ -34,6 +34,8 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 	public override long? SteamAppId => AppId;
 
 	BaseFileSystem _fileSystem;
+	protected IEnumerable<string> ScriptPackagePaths => _packageFiles.Values.SelectMany( paths => paths )
+		.Where( path => path.EndsWith( ".u", StringComparison.OrdinalIgnoreCase ) );
 
 	// PackageName (case-insensitive) -> relative file path(s) in _fileSystem
 	readonly Dictionary<string, List<string>> _packageFiles = new( StringComparer.OrdinalIgnoreCase );
@@ -138,31 +140,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			{
 				if ( exp.SerialSize <= 0 ) continue;
 
-				if ( IsTextureClass( exp.ClassName ) )
-				{
-					string vPath = MakeResourcePath( "textures", pkg.PackageName, exp.FullName, ".utx" );
-					if ( registered.Add( vPath ) )
-					{
-						context.Add( ResourceType.Texture, vPath, new TextureLoader( relPath, pkg.PackageName, exp.FullName ) );
-						_textureMountPaths.Add( pkg.PackageName, exp, vPath );
-					}
-
-					string mPath = MakeResourcePath( "materials", pkg.PackageName, exp.FullName, ".umat" );
-					if ( registered.Add( mPath ) )
-					{
-						context.Add( ResourceType.Material, mPath, new MaterialLoader( relPath, pkg.PackageName, exp.FullName ) );
-						_materialMountPaths.Add( pkg.PackageName, exp, mPath );
-					}
-				}
-				else if ( IsMaterialClass( exp.ClassName ) )
-				{
-					string mPath = MakeResourcePath( "materials", pkg.PackageName, exp.FullName, ".umat" );
-					if ( registered.Add( mPath ) )
-					{
-						context.Add( ResourceType.Material, mPath, new MaterialLoader( relPath, pkg.PackageName, exp.FullName ) );
-						_materialMountPaths.Add( pkg.PackageName, exp, mPath );
-					}
-				}
+				RegisterMaterialExport( context, registered, relPath, pkg, exp );
 			}
 		}
 
@@ -198,12 +176,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 				if ( exp.SerialSize <= 0 ) continue;
 				if ( !exp.ClassName.Equals( "StaticMesh", StringComparison.OrdinalIgnoreCase ) ) continue;
 
-				string vPath = MakeResourcePath( "models/static", pkg.PackageName, exp.FullName, ".usx" );
-				if ( registered.Add( vPath ) )
-				{
-					context.Add( ResourceType.Model, vPath, new StaticMeshLoader( relPath, pkg.PackageName, exp.FullName ) );
-					_staticMeshMountPaths.Add( pkg.PackageName, exp, vPath );
-				}
+				RegisterStaticMesh( context, registered, relPath, pkg, exp );
 			}
 		}
 
@@ -213,6 +186,13 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			foreach ( var exp in pkg.Exports )
 			{
 				if ( exp.SerialSize <= 0 ) continue;
+				// Workshop animation packages can also own the pickup, skins and fire sounds.
+				if ( IsSoundExportClass( exp.ClassName ) )
+					RegisterSounds( context, registered, relPath, pkg, exp, embedded: false );
+				else if ( exp.ClassName.Equals( "StaticMesh", StringComparison.OrdinalIgnoreCase ) )
+					RegisterStaticMesh( context, registered, relPath, pkg, exp );
+				else if ( IsTextureClass( exp.ClassName ) || IsMaterialClass( exp.ClassName ) )
+					RegisterMaterialExport( context, registered, relPath, pkg, exp );
 				if ( exp.ClassName.Equals( "MeshAnimation", StringComparison.OrdinalIgnoreCase ) )
 				{
 					_animations.TryAdd( $"{pkg.PackageName}.{exp.FullName}", pkg.ResolveRef( exp.Index + 1 ) );
@@ -260,9 +240,51 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		}
 
 
+		OnPackagesIndexed();
 		lock ( _textureAliasLock ) _textureAliasesActive = true;
 		IsMounted = true;
 		return Task.CompletedTask;
+	}
+
+	protected virtual void OnPackagesIndexed() { }
+
+	void RegisterMaterialExport( MountContext context, HashSet<string> registered, string relPath, UnrealPackage pkg, UnrealExport exp )
+	{
+		if ( IsTextureClass( exp.ClassName ) )
+		{
+			string vPath = MakeResourcePath( "textures", pkg.PackageName, exp.FullName, ".utx" );
+			if ( registered.Add( vPath ) )
+			{
+				context.Add( ResourceType.Texture, vPath, new TextureLoader( relPath, pkg.PackageName, exp.FullName ) );
+				_textureMountPaths.Add( pkg.PackageName, exp, vPath );
+			}
+
+			string mPath = MakeResourcePath( "materials", pkg.PackageName, exp.FullName, ".umat" );
+			if ( registered.Add( mPath ) )
+			{
+				context.Add( ResourceType.Material, mPath, new MaterialLoader( relPath, pkg.PackageName, exp.FullName ) );
+				_materialMountPaths.Add( pkg.PackageName, exp, mPath );
+			}
+		}
+		else if ( IsMaterialClass( exp.ClassName ) )
+		{
+			string mPath = MakeResourcePath( "materials", pkg.PackageName, exp.FullName, ".umat" );
+			if ( registered.Add( mPath ) )
+			{
+				context.Add( ResourceType.Material, mPath, new MaterialLoader( relPath, pkg.PackageName, exp.FullName ) );
+				_materialMountPaths.Add( pkg.PackageName, exp, mPath );
+			}
+		}
+	}
+
+	void RegisterStaticMesh( MountContext context, HashSet<string> registered, string relPath, UnrealPackage pkg, UnrealExport exp )
+	{
+		string vPath = MakeResourcePath( "models/static", pkg.PackageName, exp.FullName, ".usx" );
+		if ( registered.Add( vPath ) )
+		{
+			context.Add( ResourceType.Model, vPath, new StaticMeshLoader( relPath, pkg.PackageName, exp.FullName ) );
+			_staticMeshMountPaths.Add( pkg.PackageName, exp, vPath );
+		}
 	}
 
 	void RegisterSounds( MountContext context, HashSet<string> registered, string relPath, UnrealPackage pkg, UnrealExport exp, bool embedded )
@@ -275,6 +297,14 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			context.Add( ResourceType.Sound, path, new PackageSoundLoader( relPath, pkg.PackageName, exp.FullName, loop ) );
 			if ( !embedded ) (loop ? _loopSoundMountPaths : _soundMountPaths).Add( pkg.PackageName, exp, path );
 		}
+	}
+
+	internal UnrealPackage IndexedPackage( string path )
+	{
+		if ( string.IsNullOrEmpty( path ) ) return null;
+		var name = Path.GetFileNameWithoutExtension( path );
+		return _packageFiles.TryGetValue( name, out var paths ) && paths.Contains( path, StringComparer.OrdinalIgnoreCase )
+			? LoadPackageByPath( path, name ) : null;
 	}
 
 	void IndexPackageDirectory( string directory, string pattern )

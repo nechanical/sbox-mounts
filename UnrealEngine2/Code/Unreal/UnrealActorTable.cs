@@ -87,6 +87,8 @@ public sealed class UnrealActorTable
 		.Add( "Mover", UnrealActorKind.Mover )
 		.Add( "ClientMover", UnrealActorKind.Mover )
 		.Add( "Teleporter", UnrealActorKind.Teleporter, "ue2_teleporter", 40f, 43f )
+		.Add( "ScriptedSequence", UnrealActorKind.Marker, "ue2_scripted_sequence", 50f, 100f )
+		.Add( "TriggeredCondition", UnrealActorKind.Marker, "ue2_script_condition" )
 		.Add( "ScriptedTrigger", UnrealActorKind.Marker, "ue2_scripted_trigger", 50f, 100f )
 		.Add( "WeaponLocker", UnrealActorKind.Pickup, "ue2_weapon_spawn", 15f, 50f )
 		.Add( "Light", UnrealActorKind.Light )

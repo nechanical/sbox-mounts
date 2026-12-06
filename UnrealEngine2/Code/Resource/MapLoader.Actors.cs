@@ -593,7 +593,7 @@ public sealed partial class MapLoader
 		}
 	}
 
-	void BuildPointActors( List<UnrealMapActor> actors, UnrealMapActor levelMusic )
+	void BuildPointActors( UnrealPackage pkg, List<UnrealMapActor> actors, UnrealMapActor levelMusic, Dictionary<string, List<UVec3>> targets )
 	{
 		if ( actors.Count == 0 && levelMusic == null ) return;
 		var parent = new GameObject( true, "GameplayMarkers" );
@@ -631,6 +631,20 @@ public sealed partial class MapLoader
 						cylinder.IsTrigger = true;
 						cylinder.Enabled = actor.Properties.GetBool( "bCollideActors", true );
 					}
+					if ( actor.Spec?.ClassName is "ScriptedSequence" or "ScriptedTrigger" )
+					{
+						marker.PawnlessSequence = actor.Spec.ClassName == "ScriptedTrigger";
+						marker.SequenceActions = ReadSequenceActions( pkg, actor, targets );
+					}
+					if ( actor.Spec?.ClassName == "TriggeredCondition" )
+					{
+						marker.IsScriptCondition = true;
+						marker.ConditionInitiallyEnabled = actor.Properties.GetBool( "bEnabled" );
+						marker.ConditionToggles = actor.Properties.GetBool( "bToggled" );
+						marker.ConditionTriggerControlled = actor.Properties.GetBool( "bTriggerControlled" );
+					}
+					marker.ScriptPawnClass = actor.ScriptPawnClass;
+					marker.AIScriptTag = actor.Properties.GetString( "AIScriptTag" );
 					marker.Url = actor.Properties.GetString( "URL", "" );
 					marker.TargetTag = kind switch
 					{

@@ -5,7 +5,7 @@ namespace UnrealEngine2;
 /// <summary>
 /// Killing Floor (2009, Unreal Engine 2.5, Steam AppID 1250).
 /// </summary>
-public sealed class KillingFloorMount : UnrealEngine2Mount
+public sealed partial class KillingFloorMount : UnrealEngine2Mount
 {
 	public override string Ident => "kf1";
 	public override string Title => "Killing Floor";

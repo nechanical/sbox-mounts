@@ -87,15 +87,21 @@ internal sealed record UnrealActorClass( string Kind, UnrealActorSpec Spec, Unre
 	// A KF UClass has variable-length UnrealScript bytecode before its UState and UClass headers.
 	// Prefer an all-ones IgnoreMask with empty label table (0xFFFF), then allow non-empty label tables
 	// (with all-ones IgnoreMask), then non-default IgnoreMasks with 0xFFFF — all gated by exact table and EOF checks.
-	static List<UnrealProperty> ReadDefaults( UnrealPackage pkg, UnrealExport exp )
+	static List<UnrealProperty> ReadDefaults( UnrealPackage pkg, UnrealExport exp ) => ReadDefaults( pkg, exp, out _ );
+
+	internal static List<UnrealProperty> ReadDefaults( UnrealPackage pkg, UnrealExport exp, out uint classFlags )
 	{
+		classFlags = 0;
 		if ( exp.SerialSize <= 0 ) return new();
 		var r = pkg.CreateExportReader( exp );
 		if ( r.Length < 40 ) return new();
-		return Scan( requireIgnoreMask: true, requireEmptyLabels: true )
+		uint flags = 0;
+		var result = Scan( requireIgnoreMask: true, requireEmptyLabels: true )
 			?? Scan( requireIgnoreMask: true, requireEmptyLabels: false )
 			?? Scan( requireIgnoreMask: false, requireEmptyLabels: true )
 			?? new();
+		classFlags = flags;
+		return result;
 
 		static void StampSource( List<UnrealProperty> list, UnrealPackage sourcePkg, UnrealExport sourceExp )
 		{
@@ -122,7 +128,9 @@ internal sealed record UnrealActorClass( string Kind, UnrealActorSpec Spec, Unre
 				r.Seek( i + 2 );
 				try
 				{
-					r.Skip( 4 + 4 + 16 ); // StateFlags, ClassFlags, ClassGuid
+					r.Skip( 4 ); // StateFlags
+					var candidateFlags = r.ReadUInt32();
+					r.Skip( 16 ); // ClassGuid
 					int deps = r.ReadCheckedCount( 9, 10000 );
 					for ( int d = 0; d < deps; d++ ) { _ = r.ReadCompactIndex(); r.Skip( 8 ); }
 					int imports = r.ReadCheckedCount( 1, 10000 );
@@ -133,6 +141,7 @@ internal sealed record UnrealActorClass( string Kind, UnrealActorSpec Spec, Unre
 					for ( int d = 0; d < hidden; d++ ) _ = r.ReadCompactIndex();
 					var props = UnrealProperties.ReadProperties( r, pkg, r.End, out var terminated );
 					if ( !terminated || r.Position != r.End ) continue;
+					flags = candidateFlags;
 					StampSource( props, pkg, exp );
 					return props;
 				}

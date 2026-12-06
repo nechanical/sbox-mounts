@@ -496,6 +496,14 @@ public sealed partial class MapLoader
 				SrgbToLinearHdr( rgb.g ) * brightness, SrgbToLinearHdr( rgb.b ) * brightness, 1f );
 			runtime.Shadows = false;
 			runtime.Enabled = true;
+			if ( light.TriggerMode is "triggertoggle" or "triggerturnson" or "triggerturnsoff" or "triggercontrol" )
+			{
+				var receiver = go.AddComponent<UeTriggerLight>();
+				receiver.Tag = light.Tag; receiver.Mode = light.TriggerMode; receiver.InitiallyOn = light.InitiallyOn;
+				receiver.Duration = light.ChangeTime; receiver.DelayFullOn = light.DelayFullOn;
+				receiver.FullColor = runtime.LightColor;
+				receiver.RestoreInitialState();
+			}
 		}
 	}
 
