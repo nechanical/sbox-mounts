@@ -4,7 +4,7 @@ using UnrealEngine2.Unreal;
 namespace UnrealEngine2;
 
 /// <summary>
-/// Base mount for Unreal Engine 2 / 2.5 games (.utx, .uax, .usx, .ukx, .rom, .ogg).
+/// Base mount for Unreal Engine 2 / 2.5 games (.utx, .uax, .usx, .ukx, .u, .rom, .ogg).
 /// Indexes package headers at mount time and reads export byte ranges on demand so large packages
 /// are never pinned in memory.
 /// </summary>
@@ -34,6 +34,10 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 	public override long? SteamAppId => AppId;
 
 	BaseFileSystem _fileSystem;
+	protected IReadOnlyList<string> IndexedPaths( string name ) => _packageFiles.TryGetValue( name, out var paths ) ? paths : [];
+	protected UnrealPackage ReadDependencyHeader( string path ) => ReadPackageHeader( path, Path.GetFileNameWithoutExtension( path ) );
+	protected IEnumerable<string> ScriptRegistries => _fileSystem.DirectoryExists( "System" )
+		? _fileSystem.FindFile( "System", "*.ucl", false ).Select( file => "System/" + Path.GetFileName( file ) ) : [];
 	protected IEnumerable<string> ScriptPackagePaths => _packageFiles.Values.SelectMany( paths => paths )
 		.Where( path => path.EndsWith( ".u", StringComparison.OrdinalIgnoreCase ) );
 
@@ -186,30 +190,31 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			foreach ( var exp in pkg.Exports )
 			{
 				if ( exp.SerialSize <= 0 ) continue;
-				// Workshop animation packages can also own the pickup, skins and fire sounds.
-				if ( IsSoundExportClass( exp.ClassName ) )
-					RegisterSounds( context, registered, relPath, pkg, exp, embedded: false );
-				else if ( exp.ClassName.Equals( "StaticMesh", StringComparison.OrdinalIgnoreCase ) )
-					RegisterStaticMesh( context, registered, relPath, pkg, exp );
-				else if ( IsTextureClass( exp.ClassName ) || IsMaterialClass( exp.ClassName ) )
-					RegisterMaterialExport( context, registered, relPath, pkg, exp );
-				if ( exp.ClassName.Equals( "MeshAnimation", StringComparison.OrdinalIgnoreCase ) )
-				{
-					_animations.TryAdd( $"{pkg.PackageName}.{exp.FullName}", pkg.ResolveRef( exp.Index + 1 ) );
-					continue;
-				}
-				if ( !exp.ClassName.Equals( "SkeletalMesh", StringComparison.OrdinalIgnoreCase ) ) continue;
-
-				string vPath = MakeResourcePath( "models/skeletal", pkg.PackageName, exp.FullName, ".ukx" );
-				if ( registered.Add( vPath ) )
-				{
-					context.Add( ResourceType.Model, vPath, new SkeletalMeshLoader( relPath, pkg.PackageName, exp.FullName ) );
-					_skeletalMeshMountPaths.Add( pkg.PackageName, exp, vPath );
-				}
+				RegisterSkeletalExport( context, registered, relPath, pkg, exp );
 			}
 		}
 
-		// 6. Maps (.rom) + hidden 3D skybox companion scenes + embedded map sounds
+		// 6. Embedded assets use the same paths after the primary packages claim their exports.
+		foreach ( var (relPath, pkg) in EnumeratePackages( "Animations", "*.ukx" )
+			.Concat( EnumeratePackages( "StaticMeshes", "*.usx" ) )
+			.Concat( EnumeratePackages( "System", "*.u" ) ) )
+		{
+			bool script = relPath.EndsWith( ".u", StringComparison.OrdinalIgnoreCase );
+			bool staticMeshes = relPath.EndsWith( ".usx", StringComparison.OrdinalIgnoreCase );
+			foreach ( var exp in pkg.Exports )
+			{
+				if ( exp.SerialSize <= 0 ) continue;
+				if ( IsSoundExportClass( exp.ClassName ) )
+					RegisterSounds( context, registered, relPath, pkg, exp, embedded: false );
+				else if ( !staticMeshes && exp.ClassName.Equals( "StaticMesh", StringComparison.OrdinalIgnoreCase ) )
+					RegisterStaticMesh( context, registered, relPath, pkg, exp );
+				else
+					RegisterMaterialExport( context, registered, relPath, pkg, exp );
+				if ( script ) RegisterSkeletalExport( context, registered, relPath, pkg, exp );
+			}
+		}
+
+		// 7. Maps (.rom) + hidden 3D skybox companion scenes + embedded map sounds
 		// Read each map's uncached header once at mount to capture its LevelSummary Title and embedded sounds.
 		var mapTitles = new Dictionary<string, string>( StringComparer.OrdinalIgnoreCase );
 		foreach ( var (relPath, pkg) in EnumeratePackages( "Maps", $"*{MapExtension}", cacheHeaders: false ) )
@@ -248,6 +253,21 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 
 	protected virtual void OnPackagesIndexed() { }
 
+	void RegisterSkeletalExport( MountContext context, HashSet<string> registered, string relPath, UnrealPackage pkg, UnrealExport exp )
+	{
+		if ( exp.ClassName.Equals( "MeshAnimation", StringComparison.OrdinalIgnoreCase ) )
+		{
+			_animations.TryAdd( $"{pkg.PackageName}.{exp.FullName}", pkg.ResolveRef( exp.Index + 1 ) );
+			return;
+		}
+		if ( !exp.ClassName.Equals( "SkeletalMesh", StringComparison.OrdinalIgnoreCase ) ) return;
+
+		string path = MakeResourcePath( "models/skeletal", pkg.PackageName, exp.FullName, ".ukx" );
+		if ( !registered.Add( path ) ) return;
+		context.Add( ResourceType.Model, path, new SkeletalMeshLoader( relPath, pkg.PackageName, exp.FullName ) );
+		_skeletalMeshMountPaths.Add( pkg, exp, path );
+	}
+
 	void RegisterMaterialExport( MountContext context, HashSet<string> registered, string relPath, UnrealPackage pkg, UnrealExport exp )
 	{
 		if ( IsTextureClass( exp.ClassName ) )
@@ -256,14 +276,14 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			if ( registered.Add( vPath ) )
 			{
 				context.Add( ResourceType.Texture, vPath, new TextureLoader( relPath, pkg.PackageName, exp.FullName ) );
-				_textureMountPaths.Add( pkg.PackageName, exp, vPath );
+				_textureMountPaths.Add( pkg, exp, vPath );
 			}
 
 			string mPath = MakeResourcePath( "materials", pkg.PackageName, exp.FullName, ".umat" );
 			if ( registered.Add( mPath ) )
 			{
 				context.Add( ResourceType.Material, mPath, new MaterialLoader( relPath, pkg.PackageName, exp.FullName ) );
-				_materialMountPaths.Add( pkg.PackageName, exp, mPath );
+				_materialMountPaths.Add( pkg, exp, mPath );
 			}
 		}
 		else if ( IsMaterialClass( exp.ClassName ) )
@@ -272,7 +292,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			if ( registered.Add( mPath ) )
 			{
 				context.Add( ResourceType.Material, mPath, new MaterialLoader( relPath, pkg.PackageName, exp.FullName ) );
-				_materialMountPaths.Add( pkg.PackageName, exp, mPath );
+				_materialMountPaths.Add( pkg, exp, mPath );
 			}
 		}
 	}
@@ -283,7 +303,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		if ( registered.Add( vPath ) )
 		{
 			context.Add( ResourceType.Model, vPath, new StaticMeshLoader( relPath, pkg.PackageName, exp.FullName ) );
-			_staticMeshMountPaths.Add( pkg.PackageName, exp, vPath );
+			_staticMeshMountPaths.Add( pkg, exp, vPath );
 		}
 	}
 
@@ -295,7 +315,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			string path = SoundPath( pkg, exp, embedded, loop );
 			if ( !registered.Add( path ) ) continue;
 			context.Add( ResourceType.Sound, path, new PackageSoundLoader( relPath, pkg.PackageName, exp.FullName, loop ) );
-			if ( !embedded ) (loop ? _loopSoundMountPaths : _soundMountPaths).Add( pkg.PackageName, exp, path );
+			if ( !embedded ) (loop ? _loopSoundMountPaths : _soundMountPaths).Add( pkg, exp, path );
 		}
 	}
 
@@ -598,7 +618,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 
 	static string ResourceKey( UnrealPackage pkg, UnrealExport exp ) => $"{pkg.RelativePath ?? pkg.PackageName}|{exp.FullName}";
 
-	// Mounted path tables index only their registered directory. A map can share its package name with a .utx or .uax.
+	// Map sounds remain in a separate namespace from package sounds.
 	static bool IsRegisteredPackage( UnrealPackage pkg, string directory, string extension )
 		=> string.Equals( pkg.RelativePath, $"{directory}/{pkg.PackageName}{extension}", StringComparison.OrdinalIgnoreCase );
 
@@ -634,8 +654,8 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			return null;
 
 		string keyOut = $"ue2tex/{Ident}/{pkg.RelativePath ?? pkg.PackageName}/{exp.FullName}".ToLowerInvariant();
-		if ( IsRegisteredPackage( pkg, "Textures", ".utx" ) && TryGetTextureMountPath( pkg.ResolveRef( exp.Index + 1 ), out var mountPath ) )
-			keyOut = mountPath;
+		if ( _textureMountPaths.TryGetRegistered( pkg, exp, out var path ) )
+			keyOut = $"mount://{Ident}/{path}.vtex";
 		textureKey = keyOut;
 
 		return GetOrBuildNamedTexture( ResourceKey( pkg, exp ), keyOut, () => TextureLoader.BuildTexture( this, pkg, exp, keyOut ),
@@ -710,9 +730,9 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		return GetOrBuild( _materialCache, $"{ResourceKey( pkg, exp )}|{variant}", () =>
 		{
 			var material = pkg.ResolveRef( exp.Index + 1 );
-			if ( overrides.IsDefault && IsRegisteredPackage( pkg, "Textures", ".utx" ) && TryGetMaterialMountPath( material, out var path ) )
+			if ( overrides.IsDefault && _materialMountPaths.TryGetRegistered( pkg, exp, out var path ) )
 			{
-				var loaded = Material.Load( path );
+				var loaded = Material.Load( $"mount://{Ident}/{path}.vmat" );
 				if ( loaded is { IsError: false } ) return loaded;
 			}
 			string name = $"ue2mat/{pkg.RelativePath ?? pkg.PackageName}/{exp.FullName}/{variant}".ToLowerInvariant();
@@ -802,10 +822,13 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		string key = ResourceKey( pkg, exp );
 		return GetOrBuild( _soundCache, $"{key}|{loop}", () =>
 		{
-			if ( (IsRegisteredPackage( pkg, "Sounds", ".uax" ) || IsRegisteredPackage( pkg, "Maps", MapExtension ))
-				&& TryGetSoundMountPath( pkg.ResolveRef( exp.Index + 1 ), loop, out var path ) )
+			var paths = loop ? _loopSoundMountPaths : _soundMountPaths;
+			var path = IsRegisteredPackage( pkg, "Maps", MapExtension )
+				? SoundPath( pkg, exp, true, loop )
+				: paths.TryGetRegistered( pkg, exp, out var registered ) ? registered : null;
+			if ( path != null )
 			{
-				var loaded = SoundFile.Load( path );
+				var loaded = SoundFile.Load( $"mount://{Ident}/{path}.vsnd" );
 				if ( loaded is { IsError: false } ) return loaded;
 			}
 			string name = $"ue2snd/{pkg.PackageName}/{exp.FullName}{(loop ? ".loop" : "")}".ToLowerInvariant();
@@ -1066,20 +1089,35 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 	// Match UnrealPackage.FindExport: an exact path wins, and a short name must be unique.
 	sealed class ResourcePaths
 	{
-		readonly Dictionary<string, string> exact = new( StringComparer.OrdinalIgnoreCase );
+		readonly Dictionary<string, (string Source, string Path)> exact = new( StringComparer.OrdinalIgnoreCase );
 		readonly Dictionary<string, string> aliases = new( StringComparer.OrdinalIgnoreCase );
 
-		public void Add( string package, UnrealExport export, string path )
+		public void Add( UnrealPackage package, UnrealExport export, string path )
 		{
-			if ( !exact.TryAdd( $"{package}.{export.FullName}", path ) ) return;
-			string alias = $"{package}.{export.ObjectName}";
+			if ( !exact.TryAdd( $"{package.PackageName}.{export.FullName}", (package.RelativePath, path) ) ) return;
+			string alias = $"{package.PackageName}.{export.ObjectName}";
 			if ( !aliases.TryAdd( alias, path ) ) aliases[alias] = null;
+		}
+
+		// A local reference can target an export that lost a canonical path collision.
+		public bool TryGetRegistered( UnrealPackage package, UnrealExport export, out string path )
+		{
+			path = null;
+			if ( !exact.TryGetValue( $"{package.PackageName}.{export.FullName}", out var entry )
+				|| !string.Equals( entry.Source, package.RelativePath, StringComparison.OrdinalIgnoreCase ) ) return false;
+			path = entry.Path;
+			return true;
 		}
 
 		public bool TryGet( UnrealObjectRef reference, out string path )
 		{
 			string key = $"{reference.PackageName}.{reference.ObjectPath}";
-			return exact.TryGetValue( key, out path ) || (aliases.TryGetValue( key, out path ) && path != null);
+			if ( exact.TryGetValue( key, out var entry ) )
+			{
+				path = entry.Path;
+				return true;
+			}
+			return aliases.TryGetValue( key, out path ) && path != null;
 		}
 
 		public void Clear()

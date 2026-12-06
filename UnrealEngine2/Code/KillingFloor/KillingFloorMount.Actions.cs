@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.IO;
 using UnrealEngine2.Unreal;
 using ScriptFunction = System.Func<System.Collections.Generic.Dictionary<string,float>, System.Func<string,string,float>, float>;
@@ -13,6 +14,7 @@ public sealed partial class KillingFloorMount
 	static readonly string[] ActionHooks = ["postbeginplay", "reset", "getscript", "initactionfor", "actioncompleted",
 		"proceedtonextaction", "startssection", "endssection", "completewhentimer", "completewhentriggered",
 		"waitforplayer", "getdistance", "tickedaction", "stillticking", "completeonanim"];
+	readonly ConcurrentDictionary<UnrealPackage, ILookup<int, UnrealExport>> _actionMembers = new();
 
 	ActionProgram CompileMapAction( string source, int index )
 	{
@@ -32,8 +34,7 @@ public sealed partial class KillingFloorMount
 		foreach ( var (p, c) in chain )
 		{
 			defaults.AddRange( UnrealActorClass.ReadDefaults( p, c, out _ ) );
-			if ( !_scriptMembers.TryGetValue( p, out var members ) )
-				_scriptMembers[p] = members = p.Exports.ToLookup( e => e.PackageIndex );
+			var members = _actionMembers.GetOrAdd( p, package => package.Exports.ToLookup( e => e.PackageIndex ) );
 			foreach ( var member in members[c.Index + 1] )
 			{
 				string key = member.ObjectName.ToLowerInvariant();
@@ -74,32 +75,34 @@ public sealed partial class KillingFloorMount
 			initial[key] = cooked.Find( key ) is { } value ? Scalar( type, value ) : fields[key];
 		}
 		var hooks = new Dictionary<string,ScriptFunction>();
-		var cache = new Dictionary<UnrealExport,ScriptFunction>();
-		var stack = new HashSet<UnrealExport>();
-		ScriptFunction Link( string key, UnrealObjectRef? direct, int arity )
+		var cache = new Dictionary<UnrealExport, UnrealGameplayFunction>();
+		UnrealGameplayFunction.LinkedMethod Link( string key, UnrealObjectRef? direct )
 		{
 			var target = direct is { } path ? qualified.GetValueOrDefault( path.PackageName + "." + path.ObjectPath ) : virtuals.GetValueOrDefault( key );
 			if ( target.Fn == null ) return null;
-			if ( cache.TryGetValue( target.Fn, out var existing ) ) return existing;
-			if ( stack.Count >= 12 || cache.Count >= 128 || !stack.Add( target.Fn ) ) throw new InvalidDataException( "recursive or oversized action helper " + key );
-			ScriptFunction fn;
+			if ( cache.TryGetValue( target.Fn, out var existing ) ) return existing.Method;
+			if ( cache.Count >= 48 ) throw new InvalidDataException( "action method graph limit" );
+			var code = new UnrealGameplayFunction( target.Pkg, target.Fn, false, fields, Link, false, null, names );
+			cache.Add( target.Fn, code );
 			if ( target.Pkg.PackageName.Equals( "Gameplay", StringComparison.OrdinalIgnoreCase ) && target.Fn.FullName.ToLowerInvariant() is
-				"scriptedaction.actioncompleted" or "scriptedaction.postbeginplay" or "scriptedaction.reset" ) fn = (_, _) => 0;
+				"scriptedaction.actioncompleted" or "scriptedaction.postbeginplay" or "scriptedaction.reset" ) code.Method.Run = (_, _) => 0;
 			else if ( target.Pkg.PackageName.Equals( "Gameplay", StringComparison.OrdinalIgnoreCase ) && target.Fn.FullName.Equals( "ScriptedAction.ProceedToSectionEnd", StringComparison.OrdinalIgnoreCase ) )
-				fn = (_, call) => call( "sectionend", "" );
-			else fn = UnrealGameplayFunction.DecodeAction( target.Pkg, target.Fn, fields, Link, names );
-			stack.Remove( target.Fn );
-			return cache[target.Fn] = fn;
+				code.Method.Run = (frame, _) => frame.Call( "sectionend", "" );
+			else code.Build();
+			return code.Method;
 		}
 		foreach ( var key in ActionHooks )
 		{
-			try { if ( Link( key, null, 0 ) is { } fn ) hooks[key] = fn; }
+			try
+			{
+				if ( Link( key, null ) != null ) hooks[key] = cache[virtuals[key].Fn].AsHook;
+			}
 			catch ( Exception e ) when ( e is InvalidDataException or EndOfStreamException )
 			{
 				// An unsupported completion query must not prevent an immediate action or a skipped section.
 				string message = cls.ObjectName + "." + key + ": " + e.Message;
 				hooks[key] = (_, _) => throw new InvalidDataException( message );
-				stack.Clear();
+				cache.Clear();
 			}
 		}
 		return (method, values, call) =>
@@ -110,7 +113,6 @@ public sealed partial class KillingFloorMount
 				return 0;
 			}
 			if ( method.StartsWith( "$name.", StringComparison.Ordinal ) ) return names.Intern( method[6..] );
-			values["$fuel"] = 2048;
 			return hooks.TryGetValue( method, out var fn ) ? fn( values, call ) : 0;
 		};
 	}

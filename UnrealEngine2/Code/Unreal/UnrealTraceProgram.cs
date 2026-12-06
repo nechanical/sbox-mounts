@@ -34,16 +34,18 @@ internal sealed class UnrealTraceProgram
 			return list;
 		}
 	}
-	sealed record Expr( Func<Frame, TraceValue> Read, Action<Frame, TraceValue> Write = null, int Array = -1, bool Omitted = false );
+	sealed record Expr( Func<Frame, TraceValue> Read, Action<Frame, TraceValue> Write = null, int Array = -1, bool Omitted = false, string NameLiteral = null );
 	static readonly Expr None = new( _ => 0, Omitted: true );
 	readonly UnrealPackage pkg;
 	readonly UnrealReader reader;
 	readonly Dictionary<string, int> locals = new( StringComparer.OrdinalIgnoreCase );
 	readonly Dictionary<int, string> inputs = new();
 	readonly IReadOnlyDictionary<string, float> fields;
+	readonly string projectileEvent;
+	readonly Dictionary<string, string> projectileInputs = new( StringComparer.OrdinalIgnoreCase );
 	int pos, size, depth, tokens;
 
-	UnrealTraceProgram( UnrealPackage pkg, UnrealExport fn, IReadOnlyDictionary<string, float> fields )
+	UnrealTraceProgram( UnrealPackage pkg, UnrealExport fn, IReadOnlyDictionary<string, float> fields, bool projectile = false )
 	{
 		this.pkg = pkg;
 		this.fields = fields;
@@ -51,15 +53,36 @@ internal sealed class UnrealTraceProgram
 		pkg.ReadObjectHeader( reader, fn );
 		if ( pkg.Version != 128 || pkg.LicenseeVersion != 29 )
 			throw Bad( "package version" );
-		for ( int i = 0; i < 5; i++ )
-			reader.ReadCompactIndex();
+		for ( int i = 0; i < 3; i++ ) reader.ReadCompactIndex();
+		int child = reader.ReadCompactIndex();
+		reader.ReadCompactIndex();
+		if ( projectile ) {
+			projectileEvent = fn.ObjectName.ToLowerInvariant();
+			string[] args = projectileEvent switch {
+				"processtouch" => ["$other", "$hit"], "hitwall" => ["$normal", "$other"],
+				"explode" => ["$hit", "$normal"], _ => throw Bad( "unknown projectile event" )
+			};
+			var visited = new HashSet<int>();
+			while ( child > 0 && visited.Add( child ) ) {
+				var prop = pkg.ResolveRef( child ).LocalExport;
+				if ( prop == null || prop.PackageIndex != fn.Index + 1 || !prop.ClassName.EndsWith( "Property" ) ) break;
+				var h = pkg.CreateExportReader( prop );
+				pkg.ReadObjectHeader( h, prop );
+				h.ReadCompactIndex(); child = h.ReadCompactIndex(); h.Skip( 4 );
+				if ( (h.ReadUInt32() & 0x480) == 0x80 && projectileInputs.Count < args.Length )
+					projectileInputs[prop.FullName] = args[projectileInputs.Count];
+			}
+			if ( projectileInputs.Count != args.Length ) throw Bad( "projectile event signature" );
+		}
 		reader.Skip( 12 );
 		size = reader.ReadInt32();
 		if ( size is <= 0 or > 32768 )
 			throw Bad( "script size" );
 	}
 	internal static ScriptFunction Decode( UnrealPackage pkg, UnrealExport fn, IReadOnlyDictionary<string, float> fields ) => new UnrealTraceProgram( pkg, fn, fields ).Build();
-	InvalidDataException Bad( string message ) => new( $"DoTrace +{pos}: {message}" );
+	internal static ScriptFunction DecodeProjectile( UnrealPackage pkg, UnrealExport fn, IReadOnlyDictionary<string, float> fields )
+		=> new UnrealTraceProgram( pkg, fn, fields, projectile: true ).Build();
+	InvalidDataException Bad( string message ) => new( $"{projectileEvent ?? "DoTrace"} +{pos}: {message}" );
 	byte Byte()
 	{
 		pos++;
@@ -175,17 +198,22 @@ internal sealed class UnrealTraceProgram
 						uint flags = h.ReadUInt32();
 						if ( (flags & 0x80) != 0 )
 						{
-							if ( prop.ClassName != "StructProperty" )
-								throw Bad( "trace parameter type" );
-							// UStructProperty ends with the referenced struct, after the category name.
-							h.ReadCompactIndex();
-							var type = pkg.ResolveRef( h.ReadCompactIndex() ).ObjectName;
-							inputs[slot] = type switch
+							if ( projectileEvent != null && projectileInputs.TryGetValue( prop.FullName, out string input ) )
+								inputs[slot] = input;
+							else
 							{
-								"Vector" => "$start",
-								"Rotator" => "$dir",
-								_ => throw Bad( "trace parameter " + type )
-							};
+								if ( prop.ClassName != "StructProperty" )
+									throw Bad( "trace parameter type" );
+								// UStructProperty ends with the referenced struct, after the category name.
+								h.ReadCompactIndex();
+								var type = pkg.ResolveRef( h.ReadCompactIndex() ).ObjectName;
+								inputs[slot] = type switch
+								{
+									"Vector" => "$start",
+									"Rotator" => "$dir",
+									_ => throw Bad( "trace parameter " + type )
+								};
+							}
 						}
 					}
 					return new( f => f.Locals[slot], ( f, v ) => f.Locals[slot] = prop.ClassName == "ByteProperty" ? (TraceValue)(byte)(int)v.X : v,
@@ -246,11 +274,17 @@ internal sealed class UnrealTraceProgram
 			case 0x1b:
 				return Call( Name(), Args(), owner );
 			case 0x1c:
-				return Call( Obj().ObjectName.ToLowerInvariant(), Args(), owner );
+				var method = Obj();
+				var args = Args();
+				if ( projectileEvent != null && method.PackageName == "Engine" && method.ObjectPath.Equals( "Projectile.Explode", StringComparison.OrdinalIgnoreCase ) )
+					return new( f => f.Host( "destroy", "" ) );
+				return Call( method.ObjectName.ToLowerInvariant(), args, owner );
 			case 0x1d:
 				return Const( Int() );
 			case 0x1e:
 				return Const( Float() );
+			case 0x21 when projectileEvent != null:
+				return new( f => 0, NameLiteral: Name() );
 			case 0x22:
 				{
 					int pitch = Int(), yaw = Int();
@@ -326,6 +360,11 @@ internal sealed class UnrealTraceProgram
 	{
 		if ( owner == null )
 		{
+			if ( projectileEvent != null ) {
+				if ( key == "location" ) return new( f => f.Vector( "$origin" ) );
+				if ( key == "velocity" ) return new( f => f.Vector( "$velocity" ) );
+				if ( key == "mydamagetype" ) return Const( 0 );
+			}
 			if ( key == "instigator" )
 				return Const( 1 );
 			if ( key == "weapon" )
@@ -354,7 +393,7 @@ internal sealed class UnrealTraceProgram
 				return Const( 1 );
 			if ( key is "auxcollisioncylinder" or "base" or "owner" or "thirdpersonactor" )
 				return Const( 0 );
-			if ( key is "bworldgeometry" or "bdeleteme" )
+			if ( key is "bworldgeometry" or "bdeleteme" || projectileEvent != null && key is ("bprojtarget" or "bblockactors") )
 				return new( f => { f.Data["$actor"] = owner.Read( f ).X; return f.Host( "property", key ); } );
 		}
 		throw Bad( "field " + key );
@@ -383,6 +422,18 @@ internal sealed class UnrealTraceProgram
 
 	Expr Call( string name, List<Expr> a, Expr owner )
 	{
+		if ( projectileEvent != null ) {
+			if ( name == "hurtradius" && owner == null && a.Count == 5 )
+				return new( f => {
+					f.Data["$amount"] = a[0].Read( f ).X; f.Data["$radius"] = a[1].Read( f ).X;
+					f.Vector( "$impact", a[4].Read( f ) ); return f.Host( "radial", "" );
+				} );
+			if ( name == "explode" && owner == null && a.Count == 2 && projectileEvent != "explode" )
+				return new( f => { f.Vector( "$impact", a[0].Read( f ) ); f.Vector( "$impactnormal", a[1].Read( f ) ); return f.Host( "explode", "" ); } );
+			if ( name == "hitwall" && projectileEvent == "processtouch" && owner == null && a.Count == 2 )
+				return new( f => { f.Vector( "$impactnormal", a[0].Read( f ) ); f.Data["$wall"] = a[1].Read( f ).X; return f.Host( "hitwall", "" ); } );
+			if ( name != "takedamage" ) throw Bad( "projectile call " + name );
+		}
 		switch ( name )
 		{
 			case "maxrange" when a.Count == 0:
@@ -406,10 +457,11 @@ internal sealed class UnrealTraceProgram
 					throw Bad( "damage receiver" );
 				return new( f =>
 				{
-					f.Data["$actor"] = owner.Read( f ).X;
+					float receiver = owner.Read( f ).X;
 					f.Data["$damage"] = a[0].Read( f ).X;
 					f.Vector( "$impact", a[2].Read( f ) );
 					f.Vector( "$impulse", a[3].Read( f ) );
+					f.Data["$actor"] = receiver;
 					return f.Host( "damage", "" );
 				} );
 			case "updatehit" when a.Count == 3:
@@ -420,6 +472,12 @@ internal sealed class UnrealTraceProgram
 	}
 	Expr Native( int op, List<Expr> a, Expr owner )
 	{
+		if ( projectileEvent != null ) {
+			if ( op == 303 && owner != null && a.Count == 1 && a[0].NameLiteral is { } className )
+				return new( f => { f.Data["$actor"] = owner.Read( f ).X; return f.Host( "isa", className ); } );
+			if ( op == 279 && owner == null && a.Count == 0 ) return new( f => f.Host( "destroy", "" ) );
+			if ( op is 548 or 277 or 999 or 262 ) throw Bad( "projectile native " + op );
+		}
 		if ( op == 548 && a.Count is 1 or 2 ) // Actor.FastTrace
 		{
 			return new( f =>

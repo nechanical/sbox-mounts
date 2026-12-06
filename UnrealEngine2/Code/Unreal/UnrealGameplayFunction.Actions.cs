@@ -1,5 +1,3 @@
-using ScriptFunction = System.Func<System.Collections.Generic.Dictionary<string,float>, System.Func<string,string,float>, float>;
-
 namespace UnrealEngine2.Unreal;
 
 internal sealed partial class UnrealGameplayFunction
@@ -19,10 +17,6 @@ internal sealed partial class UnrealGameplayFunction
 	}
 
 	readonly ActionNames actionNames;
-
-	internal static ScriptFunction DecodeAction( UnrealPackage pkg, UnrealExport fn, IReadOnlyDictionary<string,float> fields,
-		Func<string, UnrealObjectRef?, int, ScriptFunction> linker, ActionNames names )
-		=> new UnrealGameplayFunction( pkg, fn, false, fields, linker, false, null, names ).Build();
 
 	// An action UObject and its controller, sequence and pawn have distinct identities.
 	// Context bytecode skips both the method and its arguments when evaluated on None.

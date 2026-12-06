@@ -609,7 +609,17 @@ public sealed partial class MapLoader
 					hasMusicTrigger = true;
 					break;
 				case UnrealActorKind.Pickup:
-					AddActor<UePickupSpawn>( go, actor );
+					var pickup = AddActor<UePickupSpawn>( go, actor );
+					pickup.ForceDefaultItems = actor.Properties.GetBool( "bForceDefault", true );
+					foreach ( var prop in actor.Properties.Where( p => p.ArrayIndex is >= 0 and < 11 ) )
+					{
+						if ( prop.Name == "PickupClasses" )
+						{
+							var type = (prop.SourcePackage ?? pkg).ResolveRef( prop.IntValue );
+							pickup.ItemClassOverrides.Add( prop.ArrayIndex + "=" + (type.IsNull ? "" : type.PackageName + "." + type.ObjectPath) );
+						}
+						else if ( prop.Name == "PickupWeight" ) pickup.ItemWeightOverrides.Add( prop.ArrayIndex + "=" + prop.IntValue );
+					}
 					if ( actor.SceneTag != null ) go.Tags.Add( actor.SceneTag );
 					break;
 				default:

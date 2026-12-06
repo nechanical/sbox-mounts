@@ -27,7 +27,8 @@ internal sealed class UnrealGameplayStates
 		var globals = new Dictionary<string, ScriptFunction>( functions, StringComparer.OrdinalIgnoreCase );
 		foreach ( string hook in globals.Keys.Concat( states.SelectMany( s => s.Events.Keys ) ).Distinct( StringComparer.OrdinalIgnoreCase ) )
 		{
-			if ( hook.ToLowerInvariant() is "beginstate" or "endstate" || hook.StartsWith( "Fire.", StringComparison.OrdinalIgnoreCase ) ) continue;
+			if ( hook.ToLowerInvariant() is "beginstate" or "endstate" || hook.StartsWith( "Fire.", StringComparison.OrdinalIgnoreCase )
+				|| hook.StartsWith( "AnimNotify.", StringComparison.OrdinalIgnoreCase ) ) continue;
 			functions[hook] = (v, call) => Dispatch( hook, v, call );
 			if ( !globals.ContainsKey( hook ) )
 				functions["$has." + hook] = (v, _) => Active( v )?.Events.ContainsKey( hook ) == true ? 1 : 0;

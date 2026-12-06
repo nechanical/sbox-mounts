@@ -110,7 +110,9 @@ public sealed class UnrealMeshAnimationData
 /// </summary>
 public static class UnrealSkeletalMesh
 {
-	public static UnrealSkeletalMeshData ReadMesh( UnrealPackage pkg, UnrealExport export )
+	public static UnrealSkeletalMeshData ReadMesh( UnrealPackage pkg, UnrealExport export ) => ReadMesh( pkg, export, false );
+
+	internal static UnrealSkeletalMeshData ReadMesh( UnrealPackage pkg, UnrealExport export, bool skeletonOnly )
 	{
 		var r = pkg.CreateExportReader( export );
 		_ = pkg.ReadObjectHeader( r, export );
@@ -170,6 +172,7 @@ public static class UnrealSkeletalMesh
 		}
 
 		var defaultAnim = pkg.ResolveRef( r.ReadCompactIndex() );
+		if ( skeletonOnly ) return new() { RefSkeleton = bones, DefaultAnim = defaultAnim };
 		_ = r.ReadInt32(); // SkeletalDepth
 
 		// Two legacy TArrays (empty in UT2004/KF1)
@@ -338,14 +341,16 @@ public static class UnrealSkeletalMesh
 		}
 	}
 
-	public static UnrealMeshAnimationData ReadAnimation( UnrealPackage pkg, UnrealExport export )
+	public static UnrealMeshAnimationData ReadAnimation( UnrealPackage pkg, UnrealExport export ) => ReadAnimation( pkg, export, false );
+
+	internal static UnrealMeshAnimationData ReadAnimation( UnrealPackage pkg, UnrealExport export, bool sequencesOnly )
 	{
 		var r = pkg.CreateExportReader( export );
 		var (boneNames, boneParents) = ReadAnimationSkeleton( pkg, export, r );
 
 		// Moves (MotionChunk[])
 		int moveCount = r.ReadCheckedCount( 24, 4096 );
-		var moves = new UnrealAnimMove[moveCount];
+		var moves = sequencesOnly ? Array.Empty<UnrealAnimMove>() : new UnrealAnimMove[moveCount];
 		for ( int m = 0; m < moveCount; m++ )
 		{
 			var rootSpeed = r.ReadVec3();
@@ -354,6 +359,19 @@ public static class UnrealSkeletalMesh
 			_ = r.ReadUInt32();
 
 			int boneIdxCount = r.ReadCheckedCount( 4, 1024 );
+			if ( sequencesOnly )
+			{
+				r.Skip( boneIdxCount * 4 );
+				int tracksAndRoot = r.ReadCheckedCount( 7, 1024 ) + 1;
+				for ( int n = 0; n < tracksAndRoot; n++ )
+				{
+					r.Skip( 4 );
+					r.Skip( r.ReadCheckedCount( 16, 100_000 ) * 16 );
+					r.Skip( r.ReadCheckedCount( 12, 100_000 ) * 12 );
+					r.Skip( r.ReadCheckedCount( 4, 100_000 ) * 4 );
+				}
+				continue;
+			}
 			var boneIndices = new int[boneIdxCount];
 			for ( int i = 0; i < boneIdxCount; i++ )
 				boneIndices[i] = r.ReadInt32();

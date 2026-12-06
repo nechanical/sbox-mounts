@@ -17,15 +17,52 @@ public sealed partial class KillingFloorMount
 	};
 
 	// The game and the mount are independently compiled. Keep the boundary plain BCL data.
-	public IReadOnlyList<Dictionary<string, string>> WorkshopClasses { get; private set; } = [];
+	public int WorkshopProtocolVersion => 2;
+	public IReadOnlyList<Dictionary<string, string>> WorkshopClasses
+	{
+		get
+		{
+			EnsureWorkshopPackages();
+			lock ( _workshopLock ) { EnsureWorkshopIndex(); return _workshopClasses; }
+		}
+	}
+	public IReadOnlyDictionary<string, Dictionary<string, ScriptFunction>> WorkshopFunctions
+	{
+		get
+		{
+			EnsureWorkshopPackages();
+			lock ( _workshopLock ) { EnsureWorkshopIndex(); return _workshopFunctions; }
+		}
+	}
 
-	public IReadOnlyDictionary<string, Dictionary<string, ScriptFunction>> WorkshopFunctions { get; private set; }
-		= new Dictionary<string, Dictionary<string, ScriptFunction>>();
+	readonly object _workshopLock = new();
+	volatile bool _workshopIndexAvailable;
+	bool _workshopIndexed;
+	IReadOnlyList<Dictionary<string, string>> _workshopClasses = [];
+	IReadOnlyDictionary<string, Dictionary<string, ScriptFunction>> _workshopFunctions =
+		new Dictionary<string, Dictionary<string, ScriptFunction>>( StringComparer.OrdinalIgnoreCase );
 	readonly Dictionary<UnrealPackage, ILookup<int, UnrealExport>> _scriptMembers = new();
 
 	protected override void OnPackagesIndexed()
 	{
+		lock ( _workshopLock ) _workshopIndexAvailable = true;
+	}
+
+	// s&box can enable a mount before its resources are indexed. Enter that lifecycle outside our lock.
+	void EnsureWorkshopPackages()
+	{
+		if ( !_workshopIndexAvailable && IsMounted ) _ = Resources;
+	}
+
+	// Called with _workshopLock held. Publish class metadata and its executable hooks together.
+	void EnsureWorkshopIndex()
+	{
+		if ( !_workshopIndexAvailable || _workshopIndexed ) return;
 		var rows = new List<Dictionary<string, string>>();
+		_installRules.Clear();
+		_levelRuleItems.Clear();
+		var scan = new List<Dictionary<string, string>>();
+		var mutators = RegisteredMutators( scan );
 		var functions = new Dictionary<string, Dictionary<string, ScriptFunction>>( StringComparer.OrdinalIgnoreCase );
 		var defaults = new Dictionary<UnrealExport, (List<UnrealProperty> Props, uint Flags)>();
 		foreach ( var path in ScriptPackagePaths.OrderBy( p => p, StringComparer.OrdinalIgnoreCase ) )
@@ -35,29 +72,54 @@ public sealed partial class KillingFloorMount
 			try
 			{
 				var pkg = LoadPackageByPath( path, name );
+				ScanImports( pkg, scan );
 				foreach ( var cls in pkg.Exports )
 				{
 					if ( cls.ClassIndex != 0 || cls.SuperIndex == 0 ) continue;
 					try
 					{
-						if ( ReadWorkshopClass( pkg, cls, defaults, functions ) is { } row ) rows.Add( row );
+						var row = mutators.Contains( name + "." + cls.FullName )
+							? ReadMatchMutator( pkg, cls, defaults, functions, scan ) : ReadWorkshopClass( pkg, cls, defaults, functions, scan );
+						if ( row != null )
+						{
+							rows.Add( row );
+							ScanRecord( scan, name, cls.FullName, "Catalog", row["Type"], "" );
+							if ( row.TryGetValue( "MissingModel", out var missing ) )
+								ScanRecord( scan, name, cls.FullName, "Missing", "Model", missing );
+						}
+						else ScanOtherClass( pkg, cls, scan, defaults );
 					}
-					catch ( Exception e ) { Log.Warning( $"Skipping {name}.{cls.ObjectName}: {e.Message}" ); }
+					catch ( Exception e ) { ScanRecord( scan, name, cls.FullName, "Error", "Class", e.Message ); Log.Warning( $"Skipping {name}.{cls.ObjectName}: {e.Message}" ); }
 				}
 			}
-			catch ( Exception e ) { Log.Warning( $"Skipping Workshop package {path}: {e.Message}" ); }
+			catch ( Exception e ) { ScanRecord( scan, name, "", "Error", "Package", e.Message ); Log.Warning( $"Skipping Workshop package {path}: {e.Message}" ); }
 		}
-		WorkshopFunctions = functions;
+		CheckMatchDependencies( rows, scan, defaults );
+		_scanRoots = scan;
+		_scanReport = null;
+		_workshopFunctions = functions;
 		_scriptMembers.Clear();
-		WorkshopClasses = rows;
+		_weaponNotifyNames.Clear();
+		_workshopClasses = rows;
+		_workshopIndexed = true;
 	}
 
 	protected override void Shutdown()
 	{
-		WorkshopClasses = [];
-		WorkshopFunctions = new Dictionary<string, Dictionary<string, ScriptFunction>>();
-		_scriptMembers.Clear();
-		base.Shutdown();
+		lock ( _workshopLock )
+		{
+			_workshopIndexAvailable = _workshopIndexed = false;
+			_installRules.Clear();
+			_levelRuleItems.Clear();
+			_workshopClasses = [];
+			_scanRoots = [];
+			_scanReport = null;
+			_workshopFunctions = new Dictionary<string, Dictionary<string, ScriptFunction>>( StringComparer.OrdinalIgnoreCase );
+			_actionMembers.Clear();
+			_scriptMembers.Clear();
+			_weaponNotifyNames.Clear();
+			base.Shutdown();
+		}
 	}
 
 	IEnumerable<(UnrealPackage Package, UnrealExport Class)> Lineage( UnrealPackage pkg, UnrealExport cls, bool includeEngine = false )
@@ -74,7 +136,8 @@ public sealed partial class KillingFloorMount
 	}
 
 	Dictionary<string, string> ReadWorkshopClass( UnrealPackage pkg, UnrealExport cls,
-		Dictionary<UnrealExport, (List<UnrealProperty> Props, uint Flags)> cache, Dictionary<string, Dictionary<string, ScriptFunction>> functions )
+		Dictionary<UnrealExport, (List<UnrealProperty> Props, uint Flags)> cache, Dictionary<string, Dictionary<string, ScriptFunction>> functions,
+		List<Dictionary<string, string>> scan )
 	{
 		var chain = Lineage( pkg, cls ).ToArray();
 		var bases = chain.Where( c => RetailScripts.Contains( c.Package.PackageName ) )
@@ -82,23 +145,14 @@ public sealed partial class KillingFloorMount
 		bool weapon = bases.Contains( "kfmod.kfweapon" );
 		if ( !weapon && !bases.Contains( "kfmod.kfmonster" ) ) return null;
 
-		// The game supplies implemented retail defaults. Carry overrides across all mod parents,
-		// resolving object indices in the package that declared the property.
 		List<UnrealProperty> Defaults( IEnumerable<(UnrealPackage Package, UnrealExport Class)> classes, bool includeRetail = false )
-		{
-			var props = new List<UnrealProperty>();
-			foreach ( var c in classes.TakeWhile( c => includeRetail || !RetailScripts.Contains( c.Package.PackageName ) ) )
-			{
-				if ( !cache.TryGetValue( c.Class, out var list ) )
-					cache[c.Class] = list = (UnrealActorClass.ReadDefaults( c.Package, c.Class, out var flags ), flags);
-				props.AddRange( list.Props );
-			}
-			return props;
-		}
+			=> ClassDefaults( classes, cache, includeRetail );
 
 		// A direct KFMonster subclass can rely on the retail Claw animation set without declaring it again.
-		var props = Defaults( chain, includeRetail: bases.FirstOrDefault() == "kfmod.kfmonster" );
+		bool includeRetail = bases.FirstOrDefault() == "kfmod.kfmonster";
+		var props = Defaults( chain, includeRetail );
 		if ( (cache[cls].Flags & 1u) != 0 ) return null; // UE2 CLASS_Abstract
+		var fullDefaults = includeRetail ? props : Defaults( chain, true );
 		var row = new Dictionary<string, string>
 		{
 			["Class"] = $"{pkg.PackageName}.{cls.ObjectName}", ["Type"] = weapon ? "Weapon" : "Zed",
@@ -114,50 +168,74 @@ public sealed partial class KillingFloorMount
 		var compiled = new Dictionary<string, ScriptFunction>( StringComparer.OrdinalIgnoreCase );
 		var unbound = new SortedSet<string>( StringComparer.OrdinalIgnoreCase );
 
-		BindWorkshopFunctions( chain, Defaults( chain, true ), weapon, false, compiled, unbound, row );
+		HashSet<string> notifyNames = null;
 
-		(UnrealPackage Package, UnrealExport Class)[] RelatedClasses( List<UnrealProperty> source, string key )
-		{
-			var p = source.Find( key );
-			if ( p == null ) return [];
-			var reference = p.SourcePackage.ResolveRef( p.IntValue );
-			return TryResolveObject( p.SourcePackage, reference, ".u", out var owner, out var export, "Class" )
-				? Lineage( owner, export, includeEngine: key == "ControllerClass" ).ToArray() : [];
-		}
 		// MeshRef is a late-loaded Package.Object string; Mesh is a serialized object index.
-		var mesh = props.FirstOrDefault( p => p.ArrayIndex == 0 && (p.Name.Equals( "MeshRef", StringComparison.OrdinalIgnoreCase )
-			|| p.Name.Equals( "Mesh", StringComparison.OrdinalIgnoreCase )) );
+		bool IsMesh( UnrealProperty p ) => p.ArrayIndex == 0 && (p.Name.Equals( "MeshRef", StringComparison.OrdinalIgnoreCase )
+			|| p.Name.Equals( "Mesh", StringComparison.OrdinalIgnoreCase ));
+		var overrideMesh = props.FirstOrDefault( IsMesh );
+		var mesh = overrideMesh ?? (weapon ? fullDefaults.FirstOrDefault( IsMesh ) : null);
 		if ( mesh != null )
 		{
 			var reference = mesh.SourcePackage.ResolveRef( mesh.IntValue );
 			if ( mesh.Name.Equals( "MeshRef", StringComparison.OrdinalIgnoreCase ) && mesh.StringValue is { } path )
 			{
-				int dot = path.IndexOf( '.' );
-				if ( dot > 0 ) reference = new( path[..dot], path[(dot + 1)..], path[(path.LastIndexOf( '.' ) + 1)..], "SkeletalMesh", false, null );
+				reference = PathReference( path, "SkeletalMesh" );
 			}
-			if ( TryGetSkeletalMeshMountPath( reference, out var model ) ) row["Model"] = model;
-			else if ( !reference.IsNull || !string.IsNullOrWhiteSpace( mesh.StringValue ) ) row["MissingModel"] = mesh.StringValue ?? reference.ObjectPath;
+			if ( TryGetSkeletalMeshMountPath( reference, out var model ) )
+			{
+				if ( overrideMesh != null ) row["Model"] = model;
+				if ( weapon && TryResolveObject( mesh.SourcePackage, reference, ".ukx", out var owner, out var skel, "SkeletalMesh" ) )
+				{
+					try { notifyNames = WeaponAnimationCallbacks( owner, skel ); }
+					catch ( Exception e ) when ( e is IOException or InvalidDataException )
+					{ unbound.Add( "viewmodel animation callbacks (" + e.Message + ")" ); }
+				}
+			}
+			else if ( overrideMesh != null && (!reference.IsNull || !string.IsNullOrWhiteSpace( mesh.StringValue )) ) row["MissingModel"] = mesh.StringValue ?? reference.ObjectPath;
 		}
+		BindWorkshopFunctions( chain, fullDefaults, weapon, false, compiled, unbound, row, notifyNames: notifyNames );
 		if ( weapon )
 		{
+			foreach ( var key in new[] { "ReloadAnim", "ReloadShortAnim" } )
+				if ( props.Find( key )?.StringValue is { Length: > 0 } clip ) row[key] = clip;
+			Number( props, "ReloadShortRate" );
+			Number( props, "ReloadAnimRate" );
+			if ( notifyNames is { Count: > 0 } )
+			{
+				string AmmoClass( int mode )
+				{
+					var fire = RelatedClasses( fullDefaults, "FireModeClass", mode );
+					if ( Defaults( fire, true ).Find( "AmmoClass" ) is not { } ammo ) return null;
+					var type = ammo.SourcePackage.ResolveRef( ammo.IntValue );
+					return type.IsNull ? null : type.PackageName + "." + type.ObjectPath;
+				}
+				string primary = AmmoClass( 0 ), secondary = AmmoClass( 1 );
+				row["HasPrimaryAmmo"] = (primary != null).ToString();
+				row["SecondaryAmmoPool"] = secondary == null ? "None" :
+					string.Equals( primary, secondary, StringComparison.OrdinalIgnoreCase ) ? "Primary" : "Secondary";
+			}
 			Number( props, "MagCapacity" );
 			Number( props, "Weight" );
 			var fireClasses = RelatedClasses( props, "FireModeClass" );
-			if ( props.Find( "FireModeClass", 1 ) is { } alt )
-			{
-				var reference = alt.SourcePackage.ResolveRef( alt.IntValue );
-				if ( !reference.IsNull && !RetailScripts.Contains( reference.PackageName ) )
-					unbound.Add( "secondary fire " + reference.PackageName + "." + reference.ObjectName );
-			}
 			var fire = Defaults( fireClasses, true );
-			if ( fireClasses.Any( c => c.Package.PackageName.Equals( "KFMod", StringComparison.OrdinalIgnoreCase ) && c.Class.ObjectName.Equals( "KFFire", StringComparison.OrdinalIgnoreCase ) ) )
+			var inherited = Defaults( chain.SkipWhile( c => !RetailScripts.Contains( c.Package.PackageName ) ), true );
+			ReadFireMode( 0, props, row, cache, compiled, unbound );
+			if ( !row.ContainsKey( "AmmoClass" ) && Defaults( RelatedClasses( inherited, "FireModeClass" ), true ).Find( "AmmoClass" ) is { } primaryAmmo )
 			{
-				row["FireFamily"] = "Hitscan";
-				BindWorkshopFunctions( fireClasses, fire, weapon, true, compiled, unbound, row );
+				var r = primaryAmmo.SourcePackage.ResolveRef( primaryAmmo.IntValue );
+				if ( !r.IsNull ) row["AmmoClass"] = r.PackageName + "." + r.ObjectPath;
 			}
-			else if ( fireClasses.Length > 0 && !RetailScripts.Contains( fireClasses[0].Package.PackageName ) )
-				unbound.Add( "primary fire " + fireClasses[0].Class.ObjectName );
-			if ( Defaults( chain, true ).Find( "EffectOffset" ) is { } effect )
+			// Explicitly redeclaring the same retail alt does not replace its existing native implementation.
+			var alt = props.Find( "FireModeClass", 1 );
+			var parentAlt = inherited.Find( "FireModeClass", 1 );
+			var replacement = alt == null ? default : alt.SourcePackage.ResolveRef( alt.IntValue );
+			var original = parentAlt == null ? default : parentAlt.SourcePackage.ResolveRef( parentAlt.IntValue );
+			if ( alt != null && (bases.FirstOrDefault() == "kfmod.kfweapon" ||
+				!string.Equals( replacement.PackageName, original.PackageName, StringComparison.OrdinalIgnoreCase ) ||
+				!string.Equals( replacement.ObjectPath, original.ObjectPath, StringComparison.OrdinalIgnoreCase )) )
+				ReadFireMode( 1, props, row, cache, compiled, unbound );
+			if ( fullDefaults.Find( "EffectOffset" ) is { } effect )
 			{
 				row["EffectX"] = effect.Vec3Value.X.ToString( CultureInfo.InvariantCulture );
 				row["EffectY"] = effect.Vec3Value.Y.ToString( CultureInfo.InvariantCulture );
@@ -180,7 +258,9 @@ public sealed partial class KillingFloorMount
 				row["FireSound"] = sound;
 			if ( props.Find( "TraderInfoTexture" ) is { } tex && TryGetTextureMountPath( tex.SourcePackage.ResolveRef( tex.IntValue ), out var icon ) )
 				row["TraderImage"] = icon;
-			var pickup = Defaults( RelatedClasses( props, "PickupClass" ), true );
+			var pickupClasses = RelatedClasses( props, "PickupClass" ).ToArray();
+			if ( pickupClasses.Length > 0 ) row["PickupClass"] = pickupClasses[0].Package.PackageName + "." + pickupClasses[0].Class.ObjectName;
+			var pickup = Defaults( pickupClasses, true );
 			Number( pickup, "CorrespondingPerkIndex" );
 			Number( pickup, "Cost" );
 			Number( pickup, "AmmoCost" );
@@ -190,8 +270,8 @@ public sealed partial class KillingFloorMount
 		}
 		else
 		{
-			if ( Defaults( chain, true ).GetString( "IdleRestAnim" ) is { Length: > 0 } idle ) row["IdleRestAnim"] = idle;
-			if ( Defaults( chain, true ).GetString( "AIScriptTag" ) is { Length: > 0 } aiTag ) row["AIScriptTag"] = aiTag;
+			if ( fullDefaults.GetString( "IdleRestAnim" ) is { Length: > 0 } idle ) row["IdleRestAnim"] = idle;
+			if ( fullDefaults.GetString( "AIScriptTag" ) is { Length: > 0 } aiTag ) row["AIScriptTag"] = aiTag;
 			var controllerProperty = props.Find( "ControllerClass" );
 			if ( controllerProperty != null )
 			{
@@ -225,6 +305,10 @@ public sealed partial class KillingFloorMount
 		if ( compiled.Count > 0 ) functions[row["Class"]] = compiled;
 		row["ScriptHooks"] = string.Join( ", ", compiled.Keys.Where( k => !k.StartsWith( "$" ) ).OrderBy( s => s, StringComparer.Ordinal ) );
 		row["OtherScript"] = string.Join( ", ", unbound );
+		foreach ( var detail in unbound )
+			ScanRecord( scan, pkg.PackageName, cls.FullName, "Unsupported", detail.Split( " (" )[0], detail );
+		foreach ( var method in compiled.Keys.Where( key => !key.StartsWith( "$" ) ).OrderBy( key => key, StringComparer.Ordinal ) )
+			ScanRecord( scan, pkg.PackageName, cls.FullName, "Bound", method, "" );
 		if ( !weapon )
 		{
 			if ( (props.GetString( "WalkAnim" ) ?? props.GetString( "MovementAnims" )) is { Length: > 0 } walk ) row["WalkAnim"] = walk;
@@ -235,7 +319,7 @@ public sealed partial class KillingFloorMount
 	}
 
 	void BindWorkshopFunctions( (UnrealPackage Package, UnrealExport Class)[] classes, List<UnrealProperty> values,
-		bool weapon, bool fireMode, Dictionary<string, ScriptFunction> compiled, SortedSet<string> unbound, Dictionary<string,string> row, bool controller = false )
+		bool weapon, bool fireMode, Dictionary<string, ScriptFunction> compiled, SortedSet<string> unbound, Dictionary<string,string> row, bool controller = false, HashSet<string> notifyNames = null )
 	{
 		var states = new Dictionary<string, (UnrealPackage Package, UnrealExport State)>( StringComparer.OrdinalIgnoreCase );
 		var fields = new Dictionary<string,float>( StringComparer.Ordinal );
@@ -294,44 +378,39 @@ public sealed partial class KillingFloorMount
 		var candidateTargets = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
 		void ReferenceState( string name ) => candidateTargets.Add( name );
 		var helpers = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
-		// A fresh linker per entry counts inlined helper calls and rejects recursion before gameplay.
-		Func<string, UnrealObjectRef?, int, ScriptFunction> Linker(
-			Dictionary<string, (UnrealPackage Package, UnrealExport Function)> virtuals, HashSet<string> used )
+		// Specialize virtual dispatch per entry and concrete state. A slot exists before its body is decoded,
+		// so recursive calls link back to the same function.
+		UnrealGameplayFunction.Resolver Linker(
+			Dictionary<string, (UnrealPackage Package, UnrealExport Function)> virtuals, HashSet<string> used, bool notify = false,
+			Dictionary<string, (UnrealPackage Package, UnrealExport Function)> notifyDirect = null )
 		{
-			int calls = 0;
-			var stack = new HashSet<UnrealExport>();
-			ScriptFunction Resolve( string called, UnrealObjectRef? direct, int arity )
+			var cache = new Dictionary<UnrealExport, UnrealGameplayFunction.LinkedMethod>();
+			UnrealGameplayFunction.LinkedMethod Resolve( string called, UnrealObjectRef? direct )
 			{
-				var table = direct.HasValue ? qualified : virtuals;
+				var table = direct.HasValue ? notifyDirect ?? qualified : virtuals;
 				bool global = called.StartsWith( "global.", StringComparison.Ordinal );
 				if ( global ) table = methods;
 				string key = direct is { } r ? r.PackageName + "." + r.ObjectPath : global ? called[7..] : called;
 				if ( !table.TryGetValue( key, out var target ) ) return null;
+				if ( cache.TryGetValue( target.Function, out var cached ) ) return cached;
+				if ( cache.Count >= 48 ) throw new InvalidDataException( "script method graph limit" );
+				var code = new UnrealGameplayFunction( target.Package, target.Function, weapon, fields, Resolve, controller, ReferenceState, viewNotify: notify );
+				cache.Add( target.Function, code.Method );
 				if ( controller && target.Package.PackageName.Equals( "Gameplay", StringComparison.OrdinalIgnoreCase ) &&
 					target.Function.FullName.Equals( "ScriptedController.CheckIfNearPlayer", StringComparison.OrdinalIgnoreCase ) )
-					return (values, call) => call( "checkifnearplayer", "" );
-				if ( controller && target.Package.PackageName.Equals( "Gameplay", StringComparison.OrdinalIgnoreCase ) &&
+					code.Method.Run = (frame, args) =>
+					{
+						bool present = frame.Values.TryGetValue( "$argument", out float saved );
+						frame.Values["$argument"] = args[0];
+						try { return frame.Call( "checkifnearplayer", "" ); }
+						finally { if ( present ) frame.Values["$argument"] = saved; else frame.Values.Remove( "$argument" ); }
+					};
+				else if ( controller && target.Package.PackageName.Equals( "Gameplay", StringComparison.OrdinalIgnoreCase ) &&
 					target.Function.FullName.Equals( "ScriptedController.Scripting.UnPossess", StringComparison.OrdinalIgnoreCase ) )
-					return (values, call) => call( "releasecontroller", "" );
-				if ( !stack.Add( target.Function ) || stack.Count > 8 || ++calls > 24 )
-					throw new InvalidDataException( "recursive or oversized helper chain" );
-				int count = 0;
-				foreach ( var p in _scriptMembers[target.Package][target.Function.Index + 1] )
-				{
-					if ( !p.ClassName.EndsWith( "Property", StringComparison.Ordinal ) ) continue;
-					var reader = target.Package.CreateExportReader( p );
-					target.Package.ReadObjectHeader( reader, p );
-					reader.ReadCompactIndex(); reader.ReadCompactIndex(); reader.Skip( 4 );
-					uint flags = reader.ReadUInt32();
-					if ( (flags & 0x80) == 0 || (flags & 0x400) != 0 ) continue;
-					if ( (flags & 0x100) != 0 ) throw new InvalidDataException( "out parameter on " + called );
-					count++;
-				}
-				if ( count != arity ) throw new InvalidDataException( "parameter count on " + called );
+					code.Method.Run = (frame, _) => frame.Call( "releasecontroller", "" );
+				else code.Build();
 				if ( !RetailScripts.Contains( target.Package.PackageName ) ) used.Add( (fireMode ? "Fire." : "") + target.Function.ObjectName );
-				var fn = UnrealGameplayFunction.Decode( target.Package, target.Function, weapon, fields, Resolve, controller, ReferenceState );
-				stack.Remove( target.Function );
-				return fn;
+				return code.Method;
 			}
 			return Resolve;
 		}
@@ -356,6 +435,37 @@ public sealed partial class KillingFloorMount
 			}
 			catch ( Exception e ) when ( e is InvalidDataException or EndOfStreamException )
 			{ unbound.Add( key + " (" + e.Message + ")" ); }
+		}
+
+		if ( notifyNames is { Count: > 0 } )
+		{
+			var notifyMethods = new Dictionary<string, (UnrealPackage Package, UnrealExport Function)>( methods, StringComparer.OrdinalIgnoreCase );
+			var direct = new Dictionary<string, (UnrealPackage Package, UnrealExport Function)>( qualified, StringComparer.OrdinalIgnoreCase );
+			foreach ( var (owner, cls) in classes.Where( c => RetailScripts.Contains( c.Package.PackageName ) ) )
+			{
+				if ( !_scriptMembers.TryGetValue( owner, out var members ) ) _scriptMembers[owner] = members = owner.Exports.ToLookup( e => e.PackageIndex );
+				foreach ( var fn in members[cls.Index + 1].Where( e => e.ClassName == "Function" ) )
+				{
+					notifyMethods.TryAdd( fn.ObjectName, (owner, fn) );
+					direct[owner.PackageName + "." + fn.FullName] = (owner, fn);
+				}
+			}
+			foreach ( string name in notifyNames )
+			{
+				if ( !notifyMethods.TryGetValue( name, out var method ) ) continue;
+				string key = "AnimNotify." + method.Function.ObjectName;
+				unbound.Remove( method.Function.ObjectName );
+				try
+				{
+					var used = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
+					var code = new UnrealGameplayFunction( method.Package, method.Function, true, fields, Linker( notifyMethods, used, true, direct ), false, null, viewNotify: true );
+					if ( code.Method.Parameters.Length != 0 ) throw new InvalidDataException( "animation callback requires arguments" );
+					compiled[key] = code.Build();
+					helpers.UnionWith( used );
+				}
+				catch ( Exception ex ) when ( ex is InvalidDataException or EndOfStreamException )
+				{ unbound.Add( key + " (" + ex.Message + ")" ); }
+			}
 		}
 
 		var machine = new UnrealGameplayStates();

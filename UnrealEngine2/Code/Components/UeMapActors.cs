@@ -106,6 +106,9 @@ public sealed class UeVolume : UeMapActor
 
 public sealed class UePickupSpawn : UeMapActor
 {
+	[Property] public bool ForceDefaultItems { get; set; } = true;
+	[Property] public List<string> ItemClassOverrides { get; set; } = new();
+	[Property] public List<string> ItemWeightOverrides { get; set; } = new();
 }
 
 public sealed class UeMapMarker : UeMapActor
