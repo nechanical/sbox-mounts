@@ -36,7 +36,7 @@ internal sealed partial class UnrealGameplayFunction
 				if ( formals[i].Output ) values[ArgumentKey( i )] = actual[i];
 			return result;
 		}
-		catch ( ExecutionLimit e ) when ( actionNames == null )
+		catch ( ExecutionLimit e )
 		{
 			if ( values.TryAdd( "$scriptfault", 1 ) ) Log.Warning( e.Message );
 			if ( stateCode ) values["$pc"] = -1;
@@ -58,8 +58,7 @@ internal sealed partial class UnrealGameplayFunction
 				if ( !param.Optional ) throw Bad( "missing function argument " + (i + 1) );
 				continue;
 			}
-			if ( param.Type is not ("IntProperty" or "FloatProperty" or "ByteProperty" or "BoolProperty" or "ObjectProperty")
-				&& !(param.Type == "NameProperty" && actionNames != null) )
+			if ( param.Type is not ("IntProperty" or "FloatProperty" or "ByteProperty" or "BoolProperty" or "ObjectProperty") )
 				throw Bad( "function parameter type " + param.Type );
 			inputs[i] = Value( arguments[i] ).Read;
 			if ( param.Output )

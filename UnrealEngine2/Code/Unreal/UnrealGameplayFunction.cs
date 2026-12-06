@@ -86,7 +86,6 @@ internal sealed partial class UnrealGameplayFunction
 	}
 
 	readonly bool weapon, controller, viewNotify;
-	readonly ISet<string> grantedWeapons;
 	readonly Action<string> transitionTarget;
 	readonly IReadOnlyDictionary<string, float> fields;
 	readonly Dictionary<string, int> locals = new( StringComparer.OrdinalIgnoreCase );
@@ -107,13 +106,11 @@ internal sealed partial class UnrealGameplayFunction
 		Resolver resolve = null, bool controller = false, Action<string> transitionTarget = null )
 		=> new UnrealGameplayFunction( pkg, function, weapon, fields, resolve, controller, transitionTarget ).Build();
 
-	internal UnrealGameplayFunction( UnrealPackage package, UnrealExport fn, bool isWeapon, IReadOnlyDictionary<string,float> initial, Resolver linker, bool isController, Action<string> onTransition, ActionNames names = null, bool viewNotify = false, ISet<string> grantedWeapons = null )
+	internal UnrealGameplayFunction( UnrealPackage package, UnrealExport fn, bool isWeapon, IReadOnlyDictionary<string,float> initial, Resolver linker, bool isController, Action<string> onTransition, bool viewNotify = false )
 	{
 		this.viewNotify = viewNotify;
-		this.grantedWeapons = grantedWeapons;
 		pkg = package;
 		functionOwner = fn.Index + 1;
-		actionNames = names;
 		stateCode = fn.ClassName == "State";
 		hook = fn.ObjectName.ToLowerInvariant();
 		weapon = isWeapon;
@@ -289,7 +286,6 @@ internal sealed partial class UnrealGameplayFunction
 	Expr Value( Expr e )
 	{
 		if ( e.Read != null ) return e;
-		if ( grantedWeapons != null && e.Path != null ) throw Bad( "unbound player rule field " + e.Path );
 		if ( BoundSequenceObject( e.Path ) ) return new( f => f.Values.GetValueOrDefault( e.Path ) );
 		if ( MissingReceiver( e.Path ) ) return Nothing;
 		if ( controller && e.Path == "scriptedfocus.bdeleteme" )
@@ -300,7 +296,7 @@ internal sealed partial class UnrealGameplayFunction
 		if ( key.StartsWith( "default.", StringComparison.Ordinal ) && fields.TryGetValue( key[8..], out float constant ) )
 			return new( f => constant );
 		if ( key == "default.groundspeed" && !weapon ) return new( f => f.Values.GetValueOrDefault( key ) );
-		if ( !(actionNames == null && HostField( key )) && !fields.ContainsKey( key ) ) throw Bad( "field " + key );
+		if ( !HostField( key ) && !fields.ContainsKey( key ) ) throw Bad( "field " + key );
 		var fallback = fields.GetValueOrDefault( key );
 		return new( f => f.Values.GetValueOrDefault( key, fallback ) );
 	}
@@ -321,7 +317,7 @@ internal sealed partial class UnrealGameplayFunction
 			{
 				var variable = Object();
 				if ( variable.LocalExport is not { } prop || prop.PackageIndex != functionOwner || variable.ClassName is not
-					("IntProperty" or "ByteProperty" or "FloatProperty" or "BoolProperty" or "ObjectProperty") && !(actionNames != null && variable.ClassName == "NameProperty") )
+					("IntProperty" or "ByteProperty" or "FloatProperty" or "BoolProperty" or "ObjectProperty") )
 					throw Bad( "invalid local" );
 				string key = variable.ObjectPath;
 				if ( !locals.TryGetValue( key, out int index ) )
@@ -378,14 +374,11 @@ internal sealed partial class UnrealGameplayFunction
 			case 0x19:
 			{
 				var owner = Parse(); Word(); Byte();
-				if ( actionNames != null ) return ActionMember( Value( owner ) );
 				string path = objectParameters.Contains( owner.Local ) && !weapon ? "target" : owner.Path;
 				string outer = receiver;
 				receiver = path;
 				var member = Parse();
 				receiver = outer;
-				if ( grantedWeapons != null && member.ActorCall && objectParameters.Contains( owner.Local ) )
-					return new( f => f.Locals[owner.Local] == 1 ? member.Read( f ) : 0 );
 				if ( controller && member.ActorCall ) return member;
 				if ( path == null || member.Path == null ) throw Bad( "dynamic object context" );
 				if ( !controller && !weapon && objectParameters.Contains( owner.Local ) )
@@ -405,7 +398,7 @@ internal sealed partial class UnrealGameplayFunction
 			case 0x37 when controller:
 				var arrayValue = Parse();
 				throw Bad( "dynamic array length " + (arrayValue.Path ?? "(expression)") );
-			case 0x38 when !viewNotify && grantedWeapons == null: // GlobalFunction bypasses the state override.
+			case 0x38 when !viewNotify: // GlobalFunction bypasses the state override.
 				var global = Name(); var globalArgs = Arguments();
 				// The state host dispatches global Tick to the bound class event or its retail implementation.
 				if ( global == "tick" && globalArgs.Count == 1 ) return new( f => f.Call( "global.tick", "" ) );
@@ -424,19 +417,8 @@ internal sealed partial class UnrealGameplayFunction
 			case 0x23 when controller:
 				var vector = new ScriptVector( Float(), Float(), Float() );
 				return new( Vector: _ => vector, ZeroVector: vector == ScriptVector.Zero );
-			case 0x1f when grantedWeapons != null:
-			{
-				var text = new System.Text.StringBuilder();
-				for ( byte c = Byte(); c != 0; c = Byte() )
-				{
-					if ( text.Length >= 256 ) throw Bad( "class name too long" );
-					text.Append( (char)c );
-				}
-				return new( Name: text.ToString() );
-			}
 			case 0x21:
-				string literal = Name();
-				return actionNames == null ? new( Name: literal ) : Constant( actionNames.Intern( literal ) );
+				return new( Name: Name() );
 			case 0x24: case 0x2c: return Constant( Byte() );
 			case 0x25: case 0x28: return Constant( 0 );
 			case 0x26: case 0x27: return Constant( 1 );
@@ -487,23 +469,6 @@ internal sealed partial class UnrealGameplayFunction
 		receiver = null;
 		var args = Arguments();
 		receiver = owner;
-		if ( grantedWeapons != null )
-		{
-			if ( owner == "target" && name == "giveweapon" && args.Count == 1 && !string.IsNullOrWhiteSpace( args[0].Name ) &&
-				(direct == null || direct is { PackageName: "Engine", ObjectPath: "Pawn.GiveWeapon" }) )
-			{
-				string weaponClass = args[0].Name;
-				grantedWeapons.Add( weaponClass );
-				return new( f => f.Call( "giveweapon", weaponClass ), ActorCall: true );
-			}
-			if ( owner == null && direct is { PackageName: "Engine", ObjectPath: "Mutator.ModifyPlayer" } && args.Count == 1 )
-			{
-				var pawn = Value( args[0] ).Read;
-				return new( f => pawn( f ) == 1 ? f.Call( "nextmutator", "" ) : 0 );
-			}
-			if ( owner == null && resolve?.Invoke( name, direct ) is { } helper ) return InvokeScript( helper, args );
-			throw Bad( "unbound mutator method " + name );
-		}
 		if ( viewNotify )
 		{
 			if ( owner != null ) throw Bad( "animation callback receiver " + owner );
@@ -554,7 +519,6 @@ internal sealed partial class UnrealGameplayFunction
 			return new( f => f.Call( name, "" ) );
 		if ( owner == null && resolve?.Invoke( name, direct ) is { } method )
 			return InvokeScript( method, args );
-		if ( actionNames != null ) throw Bad( "unbound action method " + name );
 		if ( direct is { } native && native.PackageName.Equals( "Engine", StringComparison.OrdinalIgnoreCase )
 			&& native.ObjectPath.StartsWith( "Actor.", StringComparison.OrdinalIgnoreCase ) )
 		{
@@ -624,11 +588,10 @@ internal sealed partial class UnrealGameplayFunction
 
 	Func<Frame, float, float> Writer( Expr dest )
 	{
-		if ( grantedWeapons != null && dest.Local < 0 ) throw Bad( "mutator write outside local frame" );
 		if ( viewNotify && dest.Local < 0 ) throw Bad( "animation callback write outside local frame" );
 		if ( dest.Assign != null ) return dest.Assign;
 		if ( dest.Local >= 0 ) return (f, n) => f.Locals[dest.Local] = n;
-		if ( dest.Path == null || (actionNames == null && HostField( dest.Path ) ? dest.Path is not ("bshotanim" or "groundspeed") && !(controller && dest.Path is ("focus" or "movetarget" or "target" or "scriptedfocus" or "bfire" or "baltfire" or "pawn.bignoreplayfiring")) : !fields.ContainsKey( dest.Path )) )
+		if ( dest.Path == null || (HostField( dest.Path ) ? dest.Path is not ("bshotanim" or "groundspeed") && !(controller && dest.Path is ("focus" or "movetarget" or "target" or "scriptedfocus" or "bfire" or "baltfire" or "pawn.bignoreplayfiring")) : !fields.ContainsKey( dest.Path )) )
 			throw Bad( "write to " + dest.Path );
 		return (f, n) => f.Values[dest.Path] = n;
 	}
@@ -710,7 +673,7 @@ internal sealed partial class UnrealGameplayFunction
 				_ => throw Bad( "operator arity" )
 			};
 		}
-		if ( (actionNames != null || viewNotify || grantedWeapons != null) && !(op is 114 or 119 or 129 or 130 or 132 or >= 133 and <= 166 or >= 169 and <= 185 or 195 or 244 or 245 or 254 or 255) )
+		if ( viewNotify && !(op is 114 or 119 or 129 or 130 or 132 or >= 133 and <= 166 or >= 169 and <= 185 or 195 or 244 or 245 or 254 or 255) )
 			throw Bad( $"unbound native {op}" );
 		if ( controller && op is 117 or 118 && args.Count == 1 && args[0].Name is ("tick" or "timer") )
 		{

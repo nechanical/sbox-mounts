@@ -17,7 +17,7 @@ public sealed partial class KillingFloorMount
 	};
 
 	// The game and the mount are independently compiled. Keep the boundary plain BCL data.
-	public int WorkshopProtocolVersion => 2;
+	public int WorkshopProtocolVersion => 3;
 	public IReadOnlyList<Dictionary<string, string>> WorkshopClasses
 	{
 		get

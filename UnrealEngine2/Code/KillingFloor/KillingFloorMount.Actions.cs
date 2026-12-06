@@ -1,7 +1,7 @@
 using System.Collections.Concurrent;
 using System.IO;
 using UnrealEngine2.Unreal;
-using ScriptFunction = System.Func<System.Collections.Generic.Dictionary<string,float>, System.Func<string,string,float>, float>;
+using UnrealEngine2.Unreal.Vm;
 using ActionProgram = System.Func<string,System.Collections.Generic.Dictionary<string,float>,System.Func<string,string,float>,float>;
 
 namespace UnrealEngine2;
@@ -9,7 +9,7 @@ namespace UnrealEngine2;
 public sealed partial class KillingFloorMount
 {
 	// Resolve only an export from an indexed package. Delegates stay inside the host process.
-	public Func<string,int,ActionProgram> MapActionCompiler => CompileMapAction;
+	public Func<string, int, ActionProgram> MapActionCompiler => CompileMapAction;
 
 	static readonly string[] ActionHooks = ["postbeginplay", "reset", "getscript", "initactionfor", "actioncompleted",
 		"proceedtonextaction", "startssection", "endssection", "completewhentimer", "completewhentriggered",
@@ -22,98 +22,141 @@ public sealed partial class KillingFloorMount
 		var placed = pkg.ResolveRef( index ).LocalExport;
 		if ( placed == null || !TryResolveObject( pkg, pkg.ResolveRef( placed.ClassIndex ), ".u", out var owner, out var cls, "Class" ) )
 			throw new InvalidDataException( "Missing action class" );
-		var chain = Lineage( owner, cls ).TakeWhile( c => !c.Package.PackageName.Equals( "Core", StringComparison.OrdinalIgnoreCase ) ).ToArray();
-		if ( !chain.Any( c => c.Package.PackageName.Equals( "Gameplay", StringComparison.OrdinalIgnoreCase ) && c.Class.ObjectName.Equals( "ScriptedAction", StringComparison.OrdinalIgnoreCase ) ) )
+
+		var loader = CreateVmLoader();
+		var actionCls = loader.LoadClass( owner, cls );
+		if ( actionCls == null || !actionCls.IsA( "ScriptedAction" ) )
 			throw new InvalidDataException( "Class does not inherit Gameplay.ScriptedAction" );
 
-		var names = new UnrealGameplayFunction.ActionNames();
-		var defaults = new List<UnrealProperty>();
-		var virtuals = new Dictionary<string,(UnrealPackage Pkg, UnrealExport Fn)>( StringComparer.OrdinalIgnoreCase );
-		var qualified = new Dictionary<string,(UnrealPackage Pkg, UnrealExport Fn)>( StringComparer.OrdinalIgnoreCase );
-		var types = new Dictionary<string,string>();
-		foreach ( var (p, c) in chain )
+		// Pre-compile declared action hooks so malformed bytecode fails cleanly during compilation.
+		var hookErrors = new Dictionary<string, string>( StringComparer.OrdinalIgnoreCase );
+		foreach ( var hookKey in ActionHooks )
 		{
-			defaults.AddRange( UnrealActorClass.ReadDefaults( p, c, out _ ) );
-			var members = _actionMembers.GetOrAdd( p, package => package.Exports.ToLookup( e => e.PackageIndex ) );
-			foreach ( var member in members[c.Index + 1] )
+			var fn = actionCls.FindMethod( hookKey );
+			if ( fn?.Export == null ) continue;
+			try { UeScriptCompiler.CompileFunction( fn ); }
+			catch ( Exception e ) when ( e is IOException or InvalidDataException or EndOfStreamException )
 			{
-				string key = member.ObjectName.ToLowerInvariant();
-				if ( member.ClassName == "Function" )
-				{
-					virtuals.TryAdd( key, (p, member) );
-					qualified[p.PackageName + "." + member.FullName] = (p, member);
-					if ( key is "movetogoal" or "turntogoal" or "getmovetargetfor" or "completeonlipsincanim"
-						&& !(p.PackageName.Equals( "Gameplay", StringComparison.OrdinalIgnoreCase ) && c.ObjectName.Equals( "LatentScriptedAction", StringComparison.OrdinalIgnoreCase )) )
-						throw new InvalidDataException( "Unsupported action callback " + member.FullName );
-				}
-				else if ( member.ClassName == "ObjectProperty" )
-				{
-					var reader = p.CreateExportReader( member );
-					p.ReadObjectHeader( reader, member );
-					reader.ReadCompactIndex(); reader.ReadCompactIndex(); reader.Skip( 8 ); reader.ReadCompactIndex();
-					if ( p.ResolveRef( reader.ReadCompactIndex() ).ObjectName.Equals( "ScriptedSequence", StringComparison.OrdinalIgnoreCase ) )
-						types.TryAdd( key, member.ClassName );
-				}
-				else if ( member.ClassName is "FloatProperty" or "IntProperty" or "ByteProperty" or "BoolProperty" or "NameProperty" )
-					types.TryAdd( key, member.ClassName );
+				hookErrors[hookKey] = cls.ObjectName + "." + hookKey + ": " + e.Message;
 			}
 		}
-		float Scalar( string type, UnrealProperty value ) => type switch
-		{
-			"ObjectProperty" when value?.IntValue is > 0 or < 0 => throw new InvalidDataException( "unbound sequence object " + value.Name ),
-			"NameProperty" => names.Intern( value?.StringValue ),
-			"FloatProperty" => value?.FloatValue ?? 0,
-			"BoolProperty" => value?.BoolValue == true ? 1 : 0,
-			_ => value?.IntValue ?? 0
-		};
+
 		var cooked = pkg.ReadObjectHeader( pkg.CreateExportReader( placed ), placed );
-		var fields = new Dictionary<string,float>();
-		var initial = new Dictionary<string,float>();
-		foreach ( var (key, type) in types )
+		var vm = new UeScriptVm( loader );
+		var actionObj = vm.CreateObject( actionCls, placed.ObjectName );
+		loader.ApplyUnrealProperties( actionObj.Fields, actionCls.PropertyTemplates, cooked, pkg );
+
+		// Snapshot initial fields so $init resets the action cleanly across rounds/restarts.
+		var initialFields = new Dictionary<string, UeValue>( StringComparer.OrdinalIgnoreCase );
+		int copyBudget = 16384;
+		foreach ( var (k, v) in actionObj.Fields )
+			initialFields[k] = v.DeepCopy( ref copyBudget );
+
+		var controller = vm.CreateObject( loader.FindClass( "Gameplay.ScriptedController" ), "ScriptedController0" );
+		var sequence = vm.CreateObject( loader.FindClass( "Gameplay.ScriptedSequence" ), "ScriptedSequence0" );
+		var pawn = vm.CreateObject( loader.FindClass( "Engine.Pawn" ), "Pawn0" );
+		controller.SetField( "SequenceScript", UeValue.FromObject( sequence ) );
+		controller.SetField( "Pawn", UeValue.FromObject( pawn ) );
+		controller.SetField( "CurrentAction", UeValue.FromObject( actionObj ) );
+
+		// Name intern table for host callers that exchange UE2 FName ids via the float dictionary.
+		var nameIds = new Dictionary<string, int>( StringComparer.OrdinalIgnoreCase );
+		var names = new List<string> { "" };
+		int Intern( string text )
 		{
-			fields[key] = Scalar( type, defaults.Find( key ) );
-			initial[key] = cooked.Find( key ) is { } value ? Scalar( type, value ) : fields[key];
+			if ( string.IsNullOrEmpty( text ) || text.Equals( "None", StringComparison.OrdinalIgnoreCase ) ) return 0;
+			if ( nameIds.TryGetValue( text, out int id ) ) return id;
+			names.Add( text );
+			return nameIds[text] = names.Count - 1;
 		}
-		var hooks = new Dictionary<string,ScriptFunction>();
-		var cache = new Dictionary<UnrealExport, UnrealGameplayFunction>();
-		UnrealGameplayFunction.LinkedMethod Link( string key, UnrealObjectRef? direct )
-		{
-			var target = direct is { } path ? qualified.GetValueOrDefault( path.PackageName + "." + path.ObjectPath ) : virtuals.GetValueOrDefault( key );
-			if ( target.Fn == null ) return null;
-			if ( cache.TryGetValue( target.Fn, out var existing ) ) return existing.Method;
-			if ( cache.Count >= 48 ) throw new InvalidDataException( "action method graph limit" );
-			var code = new UnrealGameplayFunction( target.Pkg, target.Fn, false, fields, Link, false, null, names );
-			cache.Add( target.Fn, code );
-			if ( target.Pkg.PackageName.Equals( "Gameplay", StringComparison.OrdinalIgnoreCase ) && target.Fn.FullName.ToLowerInvariant() is
-				"scriptedaction.actioncompleted" or "scriptedaction.postbeginplay" or "scriptedaction.reset" ) code.Method.Run = (_, _) => 0;
-			else if ( target.Pkg.PackageName.Equals( "Gameplay", StringComparison.OrdinalIgnoreCase ) && target.Fn.FullName.Equals( "ScriptedAction.ProceedToSectionEnd", StringComparison.OrdinalIgnoreCase ) )
-				code.Method.Run = (frame, _) => frame.Call( "sectionend", "" );
-			else code.Build();
-			return code.Method;
-		}
-		foreach ( var key in ActionHooks )
-		{
-			try
-			{
-				if ( Link( key, null ) != null ) hooks[key] = cache[virtuals[key].Fn].AsHook;
-			}
-			catch ( Exception e ) when ( e is InvalidDataException or EndOfStreamException )
-			{
-				// An unsupported completion query must not prevent an immediate action or a skipped section.
-				string message = cls.ObjectName + "." + key + ": " + e.Message;
-				hooks[key] = (_, _) => throw new InvalidDataException( message );
-				cache.Clear();
-			}
-		}
+		string NameText( float id ) => id >= 0 && id < names.Count ? names[(int)id] : "";
+
 		return (method, values, call) =>
 		{
 			if ( method == "$init" )
 			{
-				foreach ( var (key, value) in initial ) values[key] = value;
-				return 0;
+				actionObj.Fields.Clear();
+				int b = 16384;
+				foreach ( var (k, v) in initialFields )
+					actionObj.Fields[k] = v.DeepCopy( ref b );
+				foreach ( var (k, v) in actionObj.Fields )
+				{
+					string lk = k.ToLowerInvariant();
+					if ( v.Kind is UeValueKind.Int or UeValueKind.Byte or UeValueKind.Bool or UeValueKind.Float )
+						values[lk] = v.AsFloat();
+					else if ( v.Kind == UeValueKind.Name )
+						values[lk] = Intern( v.AsName() );
+				}
+				return 0f;
 			}
-			if ( method.StartsWith( "$name.", StringComparison.Ordinal ) ) return names.Intern( method[6..] );
-			return hooks.TryGetValue( method, out var fn ) ? fn( values, call ) : 0;
+			if ( method.StartsWith( "$name.", StringComparison.Ordinal ) )
+				return Intern( method[6..] );
+
+			if ( hookErrors.TryGetValue( method, out var err ) )
+				throw new InvalidDataException( err );
+
+			if ( values.TryGetValue( "$tag", out float tagId ) )
+				controller.SetField( "Tag", UeValue.FromName( NameText( tagId ) ) );
+			if ( values.TryGetValue( "$sequencetag", out float seqTagId ) )
+				sequence.SetField( "Tag", UeValue.FromName( NameText( seqTagId ) ) );
+
+			vm.OnHostCall = (cbName, cbTarget, cbArgs) =>
+			{
+				string keyLower = cbName.ToLowerInvariant();
+				switch ( keyLower )
+				{
+					case "triggerevent":
+					case "untriggerevent":
+					{
+						string tag = cbArgs.Length > 0 ? cbArgs[0].Value.AsName() : "";
+						return UeValue.FromFloat( call( keyLower, tag ) );
+					}
+					case "settimer":
+					{
+						values["$interval"] = cbArgs.Length > 0 ? cbArgs[0].Value.AsFloat() : 0f;
+						values["$loop"] = cbArgs.Length > 1 && cbArgs[1].Value.AsBool() ? 1f : 0f;
+						return UeValue.FromFloat( call( "settimer", "" ) );
+					}
+					case "checkifnearplayer":
+					{
+						values["$distance"] = cbArgs.Length > 0 ? cbArgs[0].Value.AsFloat() : 0f;
+						return UeValue.FromFloat( call( "checkifnearplayer", "" ) );
+					}
+					case "getinstigator":
+						return UeValue.FromFloat( call( "instigator", "" ) );
+					case "sectionend":
+					case "proceedtosectionend":
+						return UeValue.FromFloat( call( "sectionend", "" ) );
+					case "setwalking":
+						return UeValue.FromFloat( call( "setwalking", cbArgs.Length > 0 && cbArgs[0].Value.AsBool() ? "1" : "0" ) );
+					default:
+						return UeValue.Null;
+				}
+			};
+
+			string prevTag = controller.GetField( "Tag" ).AsName();
+			int prevActionNum = controller.GetField( "ActionNum" ).AsInt();
+
+			var vmArgs = method.ToLowerInvariant() is "initactionfor" or "stillticking" or "waitforplayer" or "getdistance" or "getscript"
+				? new[] { new UeSlot( UeValue.FromObject( controller ) ) }
+				: Array.Empty<UeSlot>();
+
+			var res = vm.Call( actionObj, method, vmArgs );
+
+			string newTag = controller.GetField( "Tag" ).AsName();
+			if ( !string.Equals( prevTag, newTag, StringComparison.OrdinalIgnoreCase ) )
+			{
+				values["$tag"] = Intern( newTag );
+				call( "tag", newTag );
+			}
+			int newActionNum = controller.GetField( "ActionNum" ).AsInt();
+			if ( newActionNum != prevActionNum )
+			{
+				values["$write"] = newActionNum;
+				call( "write.actionnum", "" );
+			}
+
+			return res.Kind == UeValueKind.Bool ? (res.AsBool() ? 1f : 0f) : res.AsFloat();
 		};
 	}
 }
