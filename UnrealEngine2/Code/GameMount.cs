@@ -372,14 +372,22 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		}
 	}
 
-	public byte[] ReadFileBytes( string relPath )
+	public byte[] ReadFileBytes( string relPath ) => ReadFileBytes( relPath, 512 * 1024 * 1024 );
+
+	protected byte[] ReadFileBytes( string relPath, int maxBytes )
 	{
-		return _fileSystem.ReadAllBytes( relPath ).ToArray();
+		using var stream = _fileSystem.OpenRead( relPath );
+		long length = stream.Length;
+		if ( length > maxBytes ) throw new InvalidDataException( $"{relPath} exceeds {maxBytes} bytes." );
+		var bytes = new byte[(int)length];
+		stream.ReadExactly( bytes );
+		return bytes;
 	}
 
 	byte[] ReadFileRange( string relPath, int offset, int length )
 	{
 		using var stream = _fileSystem.OpenRead( relPath );
+		if ( length > UnrealReader.MaxBulkBytes ) throw new InvalidDataException( $"Export in {relPath} exceeds {UnrealReader.MaxBulkBytes} bytes." );
 		if ( offset < 0 || length < 0 || length > stream.Length - offset )
 			throw new EndOfStreamException( $"Range [{offset}..{(long)offset + length}) exceeds {relPath} (length={stream.Length})." );
 		stream.Position = offset;
@@ -1136,6 +1144,9 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 
 		public bool TryGet( UnrealObjectRef reference, out string path )
 		{
+			if ( reference is { OwnerPackage: { } owner, LocalExport: { } export } )
+				return TryGetRegistered( owner, export, out path );
+
 			string key = $"{reference.PackageName}.{reference.ObjectPath}";
 			if ( exact.TryGetValue( key, out var entry ) )
 			{

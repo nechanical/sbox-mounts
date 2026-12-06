@@ -94,49 +94,59 @@ public sealed partial class MapLoader
 		var result = new DecodedLightMap[bsp.LightMapTextures.Length];
 
 		const int MaxLightMapAtlasSide = 4096;
+		long remainingAtlasBytes = 512L * 1024 * 1024;
 		foreach ( int t in usedTextures )
 		{
-			var lmt = bsp.LightMapTextures[t];
-			int w = Math.Clamp( lmt.Width > 0 ? lmt.Width : 512, 1, MaxLightMapAtlasSide );
-			int h = Math.Clamp( lmt.Height > 0 ? lmt.Height : 512, 1, MaxLightMapAtlasSide );
-			long rgbaBytes = (long)w * h * 4L;
-			byte[] rgba = null;
+			try
+			{
+				var lmt = bsp.LightMapTextures[t];
+				int w = Math.Clamp( lmt.Width > 0 ? lmt.Width : 512, 1, MaxLightMapAtlasSide );
+				int h = Math.Clamp( lmt.Height > 0 ? lmt.Height : 512, 1, MaxLightMapAtlasSide );
+				long rgbaBytes = (long)w * h * 4L;
+				if ( rgbaBytes > remainingAtlasBytes ) continue;
+				remainingAtlasBytes -= rgbaBytes;
+				byte[] rgba = null;
 
-			if ( lmt.Mip0Data.Length > 0 && lmt.Format is UnrealTextureFormat.DXT3 or UnrealTextureFormat.DXT1 )
-			{
-				rgba = DecodeDxtLightMap( lmt.Mip0Data, w, h, isDxt3: lmt.Format == UnrealTextureFormat.DXT3 );
-			}
-			else if ( lmt.Format == UnrealTextureFormat.RGBA8 && lmt.Mip0Data.Length >= rgbaBytes )
-			{
-				rgba = new byte[rgbaBytes];
-				int pixelCount = w * h;
-				for ( int p = 0; p < pixelCount; p++ )
+				if ( lmt.Mip0Data.Length > 0 && lmt.Format is UnrealTextureFormat.DXT3 or UnrealTextureFormat.DXT1 )
 				{
-					rgba[p * 4 + 0] = lmt.Mip0Data[p * 4 + 2];
-					rgba[p * 4 + 1] = lmt.Mip0Data[p * 4 + 1];
-					rgba[p * 4 + 2] = lmt.Mip0Data[p * 4 + 0];
-					rgba[p * 4 + 3] = 255;
+					rgba = DecodeDxtLightMap( lmt.Mip0Data, w, h, isDxt3: lmt.Format == UnrealTextureFormat.DXT3 );
 				}
+				else if ( lmt.Format == UnrealTextureFormat.RGBA8 && lmt.Mip0Data.Length >= rgbaBytes )
+				{
+					rgba = new byte[rgbaBytes];
+					int pixelCount = w * h;
+					for ( int p = 0; p < pixelCount; p++ )
+					{
+						rgba[p * 4 + 0] = lmt.Mip0Data[p * 4 + 2];
+						rgba[p * 4 + 1] = lmt.Mip0Data[p * 4 + 1];
+						rgba[p * 4 + 2] = lmt.Mip0Data[p * 4 + 0];
+						rgba[p * 4 + 3] = 255;
+					}
+				}
+				else if ( bsp.LightMaps.Length > 0 )
+				{
+					// Community maps saved without pre-compressed DXT lightmaps (e.g. KF-Clandestine, KF-Forgotten, KF-Hell)
+					// carry per-light raytraced visibility bitmasks in FLightMap.Bitmaps; rasterize them into the atlas.
+					lightsByRef ??= level.Lights.GroupBy( l => l.ExportObjectRef ).ToDictionary( g => g.Key, g => g.First() );
+					zonesByNumber ??= BuildZoneLookup( bsp, level.ZoneFogs );
+					rgba = SynthesizeLightMapAtlas( bsp, t, w, h, lightsByRef, zonesByNumber, level.Fog, lmIndexToZone );
+				}
+
+				if ( rgba == null )
+					continue;
+
+				var tex = Texture.Create( w, h, ImageFormat.RGBA8888 )
+					.WithName( $"{ModelPrefix}/lm/{t}" )
+					.WithStaticUsage()
+					.WithData( rgba )
+					.Finish();
+				_generatedTextures.Add( tex );
+				result[t] = new DecodedLightMap( w, h, rgba, tex );
 			}
-			else if ( bsp.LightMaps.Length > 0 )
+			catch ( Exception ex )
 			{
-				// Community maps saved without pre-compressed DXT lightmaps (e.g. KF-Clandestine, KF-Forgotten, KF-Hell)
-				// carry per-light raytraced visibility bitmasks in FLightMap.Bitmaps; rasterize them into the atlas.
-				lightsByRef ??= level.Lights.GroupBy( l => l.ExportObjectRef ).ToDictionary( g => g.Key, g => g.First() );
-				zonesByNumber ??= BuildZoneLookup( bsp, level.ZoneFogs );
-				rgba = SynthesizeLightMapAtlas( bsp, t, w, h, lightsByRef, zonesByNumber, level.Fog, lmIndexToZone );
+				Log.Warning( $"Skipping BSP lightmap {t} in {_mapName}: {ex.Message}" );
 			}
-
-			if ( rgba == null )
-				continue;
-
-			var tex = Texture.Create( w, h, ImageFormat.RGBA8888 )
-				.WithName( $"{ModelPrefix}/lm/{t}" )
-				.WithStaticUsage()
-				.WithData( rgba )
-				.Finish();
-			_generatedTextures.Add( tex );
-			result[t] = new DecodedLightMap( w, h, rgba, tex );
 		}
 
 		if ( !onlySkyZone && probeSamples != null && bsp.LightMaps.Length > 0 )
@@ -875,6 +885,11 @@ public sealed partial class MapLoader
 		try
 		{
 			skyScene = SceneFile.Load( skyPath );
+		}
+		catch ( Exception ex )
+		{
+			Log.Warning( $"Skipping skybox for {_mapName}: {ex.Message}" );
+			return;
 		}
 		finally
 		{

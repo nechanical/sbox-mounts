@@ -1,6 +1,6 @@
 // Standalone & s&box-compatible unit tests for UnrealEngine2 math, package/property/BSP parsers, and review fixes.
 // Run via sbox-cli --call run_csharp '{"path":"<absolute path to Ue2ParserUnitTests.cs>"}'
-// or from any .NET 10 harness referencing unrealengine2.dll + Sandbox managed assemblies.
+// For an offline run against the local engine, use Tests/RunUnitTests.ps1.
 
 void Check( bool passed, string subject )
 {
@@ -591,6 +591,96 @@ static void WritePropTag( System.IO.BinaryWriter w, int nameIdx, byte type, byte
 	mover.UseShortestRotation = true;
 	var midShortest = (Angles)interpMethod.Invoke( mover, new object[] { new Angles( 0, 0, 0 ), new Angles( 0, 360, 0 ), 0.5f } );
 	CheckApprox( midShortest.yaw, 0f, 1e-3f, "UeMover InterpolateAngles uses shortest path when UseShortestRotation=true" );
+}
+
+// A zero-duration loop starts a timed leg on startup and after each arrival.
+{
+	var go = new GameObject( false, "KF1 zero-duration mover regression" );
+	try
+	{
+		var mover = go.AddComponent<UnrealEngine2.UeMover>( false );
+		mover.KeyPositions = [Vector3.Zero, new Vector3( 32, 0, 0 )];
+		mover.InitialState = "ConstantLoop";
+		mover.MoveTime = 0f;
+		const System.Reflection.BindingFlags privateInstance = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+		var moverType = mover.GetType();
+		var arrive = moverType.GetMethod( "Arrive", privateInstance );
+		var moving = moverType.GetField( "_moving", privateInstance );
+		var duration = moverType.GetField( "_activeMoveDuration", privateInstance );
+
+		mover.RestoreInitialState();
+		Check( go.LocalPosition == Vector3.Zero && (bool)moving.GetValue( mover ), "Instant loop startup returns before completing the first leg" );
+		CheckApprox( (float)duration.GetValue( mover ), 0.005f, 1e-6f, "ConstantLoop uses the retail minimum duration" );
+		arrive.Invoke( mover, null );
+		Check( go.LocalPosition.x == 32f && (bool)moving.GetValue( mover ), "First loop arrival schedules the return leg" );
+		arrive.Invoke( mover, null );
+		Check( go.LocalPosition == Vector3.Zero && (bool)moving.GetValue( mover ), "Return arrival starts the next loop without recursion" );
+
+		mover.InitialState = "TriggerToggle";
+		mover.RestoreInitialState();
+		mover.MoveToKey( 1 );
+		Check( go.LocalPosition.x == 32f && !(bool)moving.GetValue( mover ), "Zero-duration non-loop movers still complete immediately" );
+	}
+	finally { go.Destroy(); }
+}
+
+// A local embedded export must never use a different package's registered URI.
+{
+	var data = BuildSyntheticPackage( ["None"], [("Core", "Class", 0, "Texture")],
+		[(0, 0, 0, "Icons", 0u, []), (-1, 0, 1, "Badge", 0u, [])] );
+	var primary = UnrealEngine2.Unreal.UnrealPackage.Read( "Shared", data, "Textures/Shared.utx" );
+	var embedded = UnrealEngine2.Unreal.UnrealPackage.Read( "Shared", data, "System/Shared.u" );
+	var mount = new UnrealEngine2.KillingFloorMount();
+	const System.Reflection.BindingFlags privateInstance = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+	var paths = typeof(UnrealEngine2.UnrealEngine2Mount).GetField( "_textureMountPaths", privateInstance ).GetValue( mount );
+	var add = paths.GetType().GetMethod( "Add" );
+	const string resourcePath = "textures/shared/icons/badge.utx";
+	add.Invoke( paths, [primary, primary.Exports[1], resourcePath] );
+	add.Invoke( paths, [embedded, embedded.Exports[1], resourcePath] );
+
+	string uri = $"mount://kf1/{resourcePath}.vtex";
+	Check( mount.TryGetTextureMountPath( primary.ResolveRef( 2 ), out var registered ) && registered == uri,
+		"Registered exact local texture still resolves" );
+	Check( !mount.TryGetTextureMountPath( embedded.ResolveRef( 2 ), out var collision ) && collision == null,
+		"Same-name embedded local texture cannot resolve to the primary package URI" );
+	var import = new UnrealEngine2.Unreal.UnrealObjectRef( "Shared", "Badge", "Badge", "Texture", false, null, null );
+	Check( mount.TryGetTextureMountPath( import, out var alias ) && alias == uri, "Unqualified import can still use the unique alias" );
+}
+
+// Camera overrides belong to the current fog zone and camera.
+{
+	var fog = new UnrealEngine2.UeZoneFogController
+	{
+		Fog = new Fog(),
+		Nodes = [new() { Plane = new Vector4( 1, 0, 0, 0 ), Front = -1, Back = -1, FrontZone = 1, BackZone = 2 }],
+		Zones = [new() { Index = 1, ClearToFogColor = true, Color = Color.Red }, new() { Index = 2 }]
+	};
+	var first = new CameraComponent { BackgroundColor = Color.Blue };
+	var second = new CameraComponent { BackgroundColor = Color.Green };
+	const System.Reflection.BindingFlags privateInstance = System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic;
+	var applyZone = fog.GetType().GetMethod( "ApplyZoneAt", privateInstance );
+	var inside = new Vector3( 1, 0, 0 );
+	var outside = new Vector3( -1, 0, 0 );
+
+	applyZone.Invoke( fog, [inside, first] );
+	Check( first.BackgroundColor == Color.Red, "Clear-to-fog zone applies its color" );
+	applyZone.Invoke( fog, [outside, first] );
+	Check( first.BackgroundColor == Color.Blue, "Leaving the clear-to-fog zone restores the camera color" );
+
+	applyZone.Invoke( fog, [inside, first] );
+	applyZone.Invoke( fog, [inside, second] );
+	Check( first.BackgroundColor == Color.Blue && second.BackgroundColor == Color.Red, "Switching cameras restores the previous camera" );
+	fog.GetType().GetMethod( "OnDisabled", privateInstance ).Invoke( fog, null );
+	Check( second.BackgroundColor == Color.Green, "Disabling the fog controller restores its camera" );
+
+	applyZone.Invoke( fog, [inside, first] );
+	var destroy = fog.GetType().GetMethod( "OnDestroy", privateInstance );
+	destroy.Invoke( fog, null );
+	Check( first.BackgroundColor == Color.Blue, "Destroying the fog controller restores its camera" );
+	applyZone.Invoke( fog, [inside, first] );
+	first.BackgroundColor = Color.White;
+	destroy.Invoke( fog, null );
+	Check( first.BackgroundColor == Color.White, "Destroying the controller preserves a later camera color change" );
 }
 
 return "PASS: All UnrealEngine2 parser, math, and review-fix unit tests passed.";

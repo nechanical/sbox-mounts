@@ -21,6 +21,7 @@ public sealed class UeScriptPackageLoader
 	readonly Dictionary<UnrealPackage, ILookup<int, UnrealExport>> _memberIndex = new();
 	readonly Dictionary<string, UeFunction> _functionsByQualified = new( StringComparer.OrdinalIgnoreCase );
 	readonly Dictionary<string, List<(char Prefix, string Key, int? Index, string Value)>> _iniSections = new( StringComparer.OrdinalIgnoreCase );
+	readonly HashSet<string> _loadingParents = new( StringComparer.OrdinalIgnoreCase );
 
 	public UeScriptPackageLoader( ClassResolver resolver )
 	{
@@ -114,18 +115,45 @@ public sealed class UeScriptPackageLoader
 			SourcePackage = pkg,
 			SourceExport = exp
 		};
-		// Register before resolving super to guard against malformed cycles.
+		if ( _loadingParents.Count >= 128 || !_loadingParents.Add( qualified ) )
+			throw new UeScriptException( $"Invalid superclass chain for {qualified}" );
+		try
+		{
+			if ( exp.SuperIndex != 0 )
+			{
+				var superRef = pkg.ResolveRef( exp.SuperIndex );
+				cls.Super = ResolveClass( pkg, superRef )
+					?? FindClass( $"{superRef.PackageName}.{superRef.ObjectName}" )
+					?? FindClass( superRef.ObjectName );
+			}
+		}
+		finally { _loadingParents.Remove( qualified ); }
+
+		// Class defaults may refer to this class. Publish its identity while those values are decoded.
+		_byShortName.TryGetValue( exp.ObjectName, out var previousShortName );
 		_classes[qualified] = cls;
 		_byShortName[exp.ObjectName] = cls;
-
-		if ( exp.SuperIndex != 0 )
+		try
 		{
-			var superRef = pkg.ResolveRef( exp.SuperIndex );
-			cls.Super = ResolveClass( pkg, superRef )
-				?? FindClass( $"{superRef.PackageName}.{superRef.ObjectName}" )
-				?? FindClass( superRef.ObjectName );
+			PopulateClass( cls, pkg, exp );
+		}
+		catch
+		{
+			if ( existing != null ) _classes[qualified] = existing;
+			else _classes.Remove( qualified );
+			if ( previousShortName != null ) _byShortName[exp.ObjectName] = previousShortName;
+			else _byShortName.Remove( exp.ObjectName );
+			throw;
 		}
 
+		foreach ( var fn in cls.Methods.Values ) _functionsByQualified[fn.QualifiedName] = fn;
+		foreach ( var state in cls.States.Values )
+			foreach ( var fn in state.Methods.Values ) _functionsByQualified[fn.QualifiedName] = fn;
+		return cls;
+	}
+
+	void PopulateClass( UeClass cls, UnrealPackage pkg, UnrealExport exp )
+	{
 		// Copy inherited defaults & templates first so child overrides win.
 		if ( cls.Super != null )
 		{
@@ -145,7 +173,6 @@ public sealed class UeScriptPackageLoader
 			{
 				var fn = ReadFunctionHeader( cls, pkg, member );
 				cls.Methods[fn.Name] = fn;
-				_functionsByQualified[fn.QualifiedName] = fn;
 			}
 			else if ( member.ClassName == "State" )
 			{
@@ -167,8 +194,6 @@ public sealed class UeScriptPackageLoader
 
 		// Apply any loaded .ini config overrides for [Package.Class].
 		ApplyConfigOverrides( cls );
-
-		return cls;
 	}
 
 	public UeFunction ResolveFunction( UnrealPackage requester, UnrealObjectRef reference )
@@ -298,7 +323,6 @@ public sealed class UeScriptPackageLoader
 			{
 				var fn = ReadFunctionHeader( ownerClass, pkg, member );
 				st.Methods[fn.Name] = fn;
-				_functionsByQualified[fn.QualifiedName] = fn;
 			}
 		}
 		// State flags (IsAuto) live at the end of the export (last 4 bytes of UState).
@@ -318,9 +342,10 @@ public sealed class UeScriptPackageLoader
 		return st;
 	}
 
-	Func<UeValue> CreatePropertyTemplate( UnrealPackage pkg, UnrealExport prop, out (string ElementClass, string StructName)? arrayElem )
+	Func<UeValue> CreatePropertyTemplate( UnrealPackage pkg, UnrealExport prop, out (string ElementClass, string StructName)? arrayElem, int depth = 0 )
 	{
 		arrayElem = null;
+		if ( depth >= 32 ) return null;
 		switch ( prop.ClassName )
 		{
 			case "IntProperty": return () => UeValue.Zero;
@@ -349,7 +374,7 @@ public sealed class UeScriptPackageLoader
 							string structName = innerRef.LocalExport.ClassName == "StructProperty"
 								? ReadStructPropertyName( pkg, innerRef.LocalExport ) : null;
 							arrayElem = (innerRef.LocalExport.ClassName, structName);
-							innerFactory = CreatePropertyTemplate( pkg, innerRef.LocalExport, out _ ) ?? (() => UeValue.Null);
+							innerFactory = CreatePropertyTemplate( pkg, innerRef.LocalExport, out _, depth + 1 ) ?? (() => UeValue.Null);
 						}
 					}
 				}
@@ -633,8 +658,11 @@ public sealed class UeScriptPackageLoader
 	}
 
 	/// <summary>Parses a UE2 config/property text literal into a <see cref="UeValue"/> using an optional type hint.</summary>
-	public static UeValue ParseConfigValue( string raw, UeValue hint )
+	public static UeValue ParseConfigValue( string raw, UeValue hint ) => ParseConfigValue( raw, hint, 0 );
+
+	static UeValue ParseConfigValue( string raw, UeValue hint, int depth )
 	{
+		if ( depth >= 32 ) throw new UeScriptException( "Config nesting exceeds 32 levels" );
 		raw = raw?.Trim() ?? "";
 		if ( raw.Length >= 2 && raw[0] == '"' && raw[^1] == '"' )
 			return UeValue.FromString( raw[1..^1] );
@@ -663,7 +691,7 @@ public sealed class UeScriptPackageLoader
 					{
 						string fKey = part[..eq].Trim();
 						string fVal = part[(eq + 1)..].Trim();
-						st.Set( fKey, ParseConfigValue( fVal, UeValue.Null ) );
+						st.Set( fKey, ParseConfigValue( fVal, UeValue.Null, depth + 1 ) );
 					}
 				}
 			}

@@ -78,19 +78,22 @@ public sealed partial class MapLoader
 				if ( !batches.TryGetValue( matKey, out batch ) )
 				{
 					var overrides = new MaterialOverrides( twoSided, masked, translucent, unlit, Modulated: modulated );
-					MaterialPasses passes;
-					if ( lmTexIdx >= 0 )
+					MaterialPasses passes = null;
+					try
 					{
-						var lmTex = lightMaps[lmTexIdx].GpuTexture;
-						passes = surf.MaterialRef.IsNull
-							? null
-							: MaterialLoader.BuildMaterialPasses( Host, pkg, surf.MaterialRef, $"{ModelPrefix}/bspmat/{bspMatIndex++}", overrides, lmTex );
-						if ( passes?.Primary != null ) _generatedMaterials.Add( passes.Primary );
-						if ( passes?.Secondary != null ) _generatedMaterials.Add( passes.Secondary );
+						if ( lmTexIdx >= 0 )
+						{
+							var lmTex = lightMaps[lmTexIdx].GpuTexture;
+							if ( !surf.MaterialRef.IsNull )
+								passes = MaterialLoader.BuildMaterialPasses( Host, pkg, surf.MaterialRef, $"{ModelPrefix}/bspmat/{bspMatIndex++}", overrides, lmTex );
+							if ( passes?.Primary != null ) _generatedMaterials.Add( passes.Primary );
+							if ( passes?.Secondary != null ) _generatedMaterials.Add( passes.Secondary );
+						}
+						else passes = Host.GetOrCreateMaterialPasses( pkg, surf.MaterialRef, overrides );
 					}
-					else
+					catch ( Exception ex )
 					{
-						passes = Host.GetOrCreateMaterialPasses( pkg, surf.MaterialRef, overrides );
+						Log.Warning( $"Using fallback BSP material for {_mapName}: {materialPath}: {ex.Message}" );
 					}
 
 					var mat = passes?.Primary;

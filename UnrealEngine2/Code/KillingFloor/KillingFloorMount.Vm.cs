@@ -52,11 +52,14 @@ public sealed partial class KillingFloorMount
 			{
 				try
 				{
-					var bytes = ReadFileBytes( iniPath );
-					if ( bytes.Length is > 0 and <= 2 * 1024 * 1024 )
+					var bytes = ReadFileBytes( iniPath, 2 * 1024 * 1024 );
+					if ( bytes.Length > 0 )
 						list.Add( Encoding.UTF8.GetString( bytes ) );
 				}
-				catch ( IOException ) { }
+				catch ( Exception ex ) when ( ex is IOException or InvalidDataException )
+				{
+					Log.Warning( $"Skipping script config {iniPath}: {ex.Message}" );
+				}
 			}
 			_cachedIniTexts = list;
 		}

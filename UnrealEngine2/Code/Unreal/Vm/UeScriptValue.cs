@@ -290,12 +290,15 @@ public sealed class UeArray
 	{
 		if ( index < 0 || index > Items.Count || count < 0 || count > MaxLength - Items.Count )
 			throw new UeScriptException( $"array insert({index}, {count}) invalid" );
-		for ( int i = 0; i < count; i++ ) Items.Insert( index, ElementFactory() );
+		if ( count == 0 ) return;
+		var inserted = new UeValue[count];
+		for ( int i = count - 1; i >= 0; i-- ) inserted[i] = ElementFactory();
+		Items.InsertRange( index, inserted );
 	}
 
 	public void Remove( int index, int count )
 	{
-		if ( index < 0 || count < 0 || index + count > Items.Count )
+		if ( index < 0 || index > Items.Count || count < 0 || count > Items.Count - index )
 			throw new UeScriptException( $"array remove({index}, {count}) invalid" );
 		if ( count > 0 ) Items.RemoveRange( index, count );
 	}
@@ -329,6 +332,7 @@ public sealed class UeObject
 	public UeObject Outer { get; set; }
 	public int HostId { get; set; } = -1;
 	public bool Destroyed { get; set; }
+	internal UeScriptVm Vm { get; init; }
 
 	public Dictionary<string, UeValue> Fields { get; } = new( StringComparer.OrdinalIgnoreCase );
 
@@ -367,13 +371,17 @@ public sealed class UeObject
 		if ( Fields.TryGetValue( name, out var v ) ) return v;
 		if ( Class != null && Class.Defaults.TryGetValue( name, out var def ) )
 		{
-			int budget = 4096;
+			bool charge = Vm?.IsExecuting == true;
+			int initialBudget = charge ? Math.Min( Vm.Budget, 4096 ) : 4096;
+			int budget = initialBudget;
 			var copy = def.DeepCopy( ref budget );
+			if ( charge ) Vm.ChargeWork( initialBudget - budget );
 			Fields[name] = copy;
 			return copy;
 		}
 		if ( Class != null && Class.PropertyTemplates.TryGetValue( name, out var factory ) )
 		{
+			if ( Vm?.IsExecuting == true ) Vm.ChargeWork( 1 );
 			var created = factory();
 			Fields[name] = created;
 			return created;

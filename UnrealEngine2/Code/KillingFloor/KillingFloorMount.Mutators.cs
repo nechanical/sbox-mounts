@@ -13,8 +13,8 @@ public sealed partial class KillingFloorMount
 		foreach ( var path in ScriptRegistries )
 		{
 			byte[] contents;
-			try { contents = ReadFileBytes( path ); }
-			catch ( IOException ex )
+			try { contents = ReadFileBytes( path, 2 * 1024 * 1024 ); }
+			catch ( Exception ex ) when ( ex is IOException or InvalidDataException )
 			{
 				ScanRecord( scan, Path.GetFileNameWithoutExtension( path ), "", "Error", "Mutator registry", ex.Message );
 				continue;

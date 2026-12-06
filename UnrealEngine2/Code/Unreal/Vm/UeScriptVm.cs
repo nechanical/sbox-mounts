@@ -41,10 +41,18 @@ public sealed class UeScriptVm
 
 	public int Budget = DefaultBudget;
 	int _callDepth;
+	bool _stepping;
 	int _nextObjectId = 1;
 	float _timeSeconds;
 
 	public float TimeSeconds => _timeSeconds;
+	internal bool IsExecuting => _callDepth > 0 || _stepping;
+
+	internal void ChargeWork( int units )
+	{
+		if ( units > Budget ) throw new UeScriptException( "script execution budget exceeded" );
+		Budget -= units;
+	}
 
 	public UeScriptVm( UeScriptPackageLoader loader, int netMode = 0, int? randomSeed = null )
 	{
@@ -74,8 +82,9 @@ public sealed class UeScriptVm
 
 	public UeObject CreateObject( UeClass cls, string name = null, UeObject outer = null )
 	{
+		if ( IsExecuting ) ChargeWork( 8 );
 		string objName = string.IsNullOrEmpty( name ) ? $"{cls?.ObjectName ?? "Object"}_{_nextObjectId++}" : name;
-		var obj = new UeObject( cls, objName, outer );
+		var obj = new UeObject( cls, objName, outer ) { Vm = this };
 		if ( cls != null && cls.IsA( "Actor" ) )
 		{
 			obj.SetField( "Level", UeValue.FromObject( Level ) );
@@ -102,6 +111,7 @@ public sealed class UeScriptVm
 		if ( cls.SourceExport == null && Loader.FindClass( cls.QualifiedName ) is { SourceExport: not null } resolved )
 			cls = resolved;
 		if ( cls.IsAbstract ) return null;
+		if ( Actors.Count >= 16_384 ) throw new UeScriptException( "script actor limit exceeded" );
 		var actor = CreateObject( cls );
 		actor.SetField( "Level", UeValue.FromObject( Level ) );
 		if ( owner != null ) actor.SetField( "Owner", UeValue.FromObject( owner ) );
@@ -207,14 +217,14 @@ public sealed class UeScriptVm
 
 	public void RunModifyPlayer( UeObject pawn )
 	{
-		if ( Mutators.Count == 0 || pawn == null ) return;
-		Call( Mutators[0], "ModifyPlayer", [new UeSlot( UeValue.FromObject( pawn ) )] );
+		if ( pawn == null || Game.GetField( "BaseMutator" ).AsObject is not { Destroyed: false } head ) return;
+		Call( head, "ModifyPlayer", [new UeSlot( UeValue.FromObject( pawn ) )] );
 	}
 
 	public void RunMutate( string command, UeObject sender )
 	{
-		if ( Mutators.Count == 0 ) return;
-		Call( Mutators[0], "Mutate", [new UeSlot( UeValue.FromString( command ) ), new UeSlot( UeValue.FromObject( sender ) )] );
+		if ( Game.GetField( "BaseMutator" ).AsObject is not { Destroyed: false } head ) return;
+		Call( head, "Mutate", [new UeSlot( UeValue.FromString( command ) ), new UeSlot( UeValue.FromObject( sender ) )] );
 	}
 
 	public void RunScoreKill( UeObject killer, UeObject killed )
@@ -295,6 +305,18 @@ public sealed class UeScriptVm
 		actor.TimerRate = 0f;
 		actor.TimerRemaining = 0f;
 		actor.StatePc = -1;
+
+		int mutatorIndex = Mutators.IndexOf( actor );
+		if ( mutatorIndex >= 0 )
+		{
+			Mutators.RemoveAt( mutatorIndex );
+			var next = UeValue.FromObject( mutatorIndex < Mutators.Count ? Mutators[mutatorIndex] : null );
+			if ( mutatorIndex == 0 )
+				Game.SetField( "BaseMutator", next );
+			else
+				Mutators[mutatorIndex - 1].SetField( "NextMutator", next );
+		}
+
 		Call( actor, "Destroyed", [] );
 		OnActorDestroyed?.Invoke( actor );
 		HostCallback( "DestroyActor", actor, [] );
@@ -327,32 +349,100 @@ public sealed class UeScriptVm
 		}
 	}
 
+	void SetTimeSeconds( float time )
+	{
+		_timeSeconds = time;
+		Level.SetField( "TimeSeconds", UeValue.FromFloat( time ) );
+		Level.SetField( "bStartup", UeValue.False );
+	}
+
+	void FireTimer( UeObject actor )
+	{
+		if ( actor.TimerLoop ) actor.TimerRemaining = actor.TimerRate;
+		else { actor.TimerRate = 0f; actor.TimerRemaining = 0f; }
+		if ( !actor.DisabledProbes.Contains( "Timer" ) )
+			Call( actor, "Timer", [] );
+	}
+
+	// Match configuration rebuilds a fresh VM for each snapshot. Run its timers
+	// in deadline order so callbacks can cancel, repeat or schedule other timers.
+	internal double ReplayTimers( double elapsed )
+	{
+		if ( !double.IsFinite( elapsed ) || elapsed > float.MaxValue )
+			throw new ArgumentOutOfRangeException( nameof( elapsed ) );
+		if ( _stepping || _callDepth > 0 ) throw new InvalidOperationException( "Script timer replay is already active" );
+		_stepping = true;
+		Budget = DefaultBudget;
+		try { return ReplayActorTimers( elapsed ); }
+		finally { _stepping = false; }
+	}
+
+	double ReplayActorTimers( double elapsed )
+	{
+		double time = _timeSeconds;
+		elapsed = Math.Max( elapsed, time );
+
+		static bool ActiveTimer( UeObject actor ) => !actor.Destroyed && actor.TimerRate > 0f && float.IsFinite( actor.TimerRemaining );
+		while ( true )
+		{
+			ChargeWork( Actors.Count + 1 );
+			UeObject next = null;
+			float delay = float.PositiveInfinity;
+			foreach ( var actor in Actors )
+			{
+				if ( !ActiveTimer( actor ) ) continue;
+				float candidate = Math.Max( 0f, actor.TimerRemaining );
+				if ( candidate >= delay ) continue;
+				delay = candidate;
+				next = actor;
+			}
+
+			double deadline = time + delay;
+			double until = Math.Min( elapsed, deadline );
+			float delta = (float)(until - time);
+			if ( delta > 0f )
+			{
+				ChargeWork( Actors.Count );
+				foreach ( var actor in Actors )
+					if ( ActiveTimer( actor ) ) actor.TimerRemaining = Math.Max( 0f, actor.TimerRemaining - delta );
+				SetTimeSeconds( (float)until );
+			}
+
+			if ( next == null || deadline > elapsed ) return deadline;
+			time = deadline;
+			FireTimer( next );
+		}
+	}
+
 	/// <summary>
 	/// Advances simulation time by <paramref name="deltaTime"/> seconds: updates timers, resumes latent Sleep()
 	/// state blocks, and invokes Tick(deltaTime) on active scripted actors.
 	/// </summary>
 	public void Step( float deltaTime )
 	{
-		if ( deltaTime <= 0f || !float.IsFinite( deltaTime ) ) return;
-		_timeSeconds += deltaTime;
-		Level.SetField( "TimeSeconds", UeValue.FromFloat( _timeSeconds ) );
-		Level.SetField( "bStartup", UeValue.False );
+		if ( _stepping || _callDepth > 0 || deltaTime <= 0f || !float.IsFinite( _timeSeconds + deltaTime ) ) return;
+		_stepping = true;
+		Budget = DefaultBudget;
+		try { StepActors( deltaTime ); }
+		finally { _stepping = false; }
+	}
+
+	void StepActors( float deltaTime )
+	{
+		SetTimeSeconds( _timeSeconds + deltaTime );
 
 		// 1. Fire actor timers
+		ChargeWork( Actors.Count );
 		foreach ( var actor in Actors.ToArray() )
 		{
 			if ( actor.Destroyed || actor.TimerRate <= 0f ) continue;
 			actor.TimerRemaining -= deltaTime;
 			if ( actor.TimerRemaining <= 0f )
-			{
-				if ( actor.TimerLoop ) actor.TimerRemaining = actor.TimerRate;
-				else { actor.TimerRate = 0f; actor.TimerRemaining = 0f; }
-				if ( !actor.DisabledProbes.Contains( "Timer" ) )
-					Call( actor, "Timer", [] );
-			}
+				FireTimer( actor );
 		}
 
 		// 2. Resume sleeping state machines
+		ChargeWork( Actors.Count );
 		foreach ( var actor in Actors.ToArray() )
 		{
 			if ( actor.Destroyed || actor.StatePc < 0 || string.IsNullOrEmpty( actor.StateName ) ) continue;
@@ -369,6 +459,7 @@ public sealed class UeScriptVm
 
 		// 3. Fire Tick(deltaTime) on actors with scripted Tick methods
 		var dtSlot = new[] { new UeSlot( UeValue.FromFloat( deltaTime ) ) };
+		ChargeWork( Actors.Count );
 		foreach ( var actor in Actors.ToArray() )
 		{
 			if ( actor.Destroyed || actor.DisabledProbes.Contains( "Tick" ) ) continue;
@@ -427,7 +518,7 @@ public sealed class UeScriptVm
 		if ( body == null ) { actor.StatePc = -1; return; }
 
 		bool topLevel = _callDepth == 0;
-		if ( topLevel ) Budget = DefaultBudget;
+		if ( topLevel && !_stepping ) Budget = DefaultBudget;
 		if ( ++_callDepth > MaxCallDepth )
 		{
 			_callDepth--;
@@ -446,7 +537,7 @@ public sealed class UeScriptVm
 	{
 		if ( target == null && classContext == null ) return UeValue.Null;
 		bool topLevel = _callDepth == 0;
-		if ( topLevel ) Budget = DefaultBudget;
+		if ( topLevel && !_stepping ) Budget = DefaultBudget;
 		if ( ++_callDepth > MaxCallDepth )
 		{
 			_callDepth--;
@@ -455,6 +546,7 @@ public sealed class UeScriptVm
 
 		try
 		{
+			ChargeWork( 1 );
 			UeFunction fn = null;
 			if ( directRef.HasValue && !directRef.Value.IsNull )
 				fn = Loader.ResolveFunction( callerPkg, directRef.Value );
@@ -547,6 +639,7 @@ public sealed class UeScriptVm
 
 	public List<UeObject> FindActors( UeClass baseClass, string matchTag = null, bool dynamicOnly = false, UeObject ownerFilter = null )
 	{
+		if ( IsExecuting ) ChargeWork( Actors.Count );
 		var results = new List<UeObject>();
 		foreach ( var actor in Actors )
 		{
@@ -566,6 +659,7 @@ public sealed class UeScriptVm
 
 	public List<UeObject> FindActorsInRadius( UeClass baseClass, NumVec3 origin, float radius )
 	{
+		if ( IsExecuting ) ChargeWork( Actors.Count );
 		float rSq = radius * radius;
 		var results = new List<UeObject>();
 		foreach ( var actor in Actors )
@@ -579,7 +673,11 @@ public sealed class UeScriptVm
 		return results;
 	}
 
-	internal void EmitLog( string message, string tag ) => Logs.Add( (tag ?? "ScriptLog", message ?? "") );
+	internal void EmitLog( string message, string tag )
+	{
+		ChargeWork( (message?.Length ?? 0) + (tag?.Length ?? 0) + 1 );
+		Logs.Add( (tag ?? "ScriptLog", message ?? "") );
+	}
 
 	internal void RecordGrantedWeapon( UeObject target, string weaponClass ) => GrantedWeapons.Add( (target, weaponClass) );
 

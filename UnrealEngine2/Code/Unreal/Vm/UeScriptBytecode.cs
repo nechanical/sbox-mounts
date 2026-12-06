@@ -357,7 +357,11 @@ internal sealed class UeScriptCompiler
 						arr = new UeArray();
 						arrSlot.Write( UeValue.FromArray( arr ) );
 					}
-					return new UeSlot( arr.Get( idx ), v => arr.Set( idx, v ) );
+					return new UeSlot( arr.Get( idx ), v =>
+					{
+						f.Vm.ChargeWork( Math.Max( 0, idx + 1 - arr.Count ) );
+						arr.Set( idx, v );
+					} );
 				};
 			}
 			case 0x11: // New(outer, name, flags, class)
@@ -602,7 +606,12 @@ internal sealed class UeScriptCompiler
 						arr = new UeArray();
 						arrSlot.Write( UeValue.FromArray( arr ) );
 					}
-					return new UeSlot( UeValue.FromInt( arr.Count ), v => arr.Resize( v.AsInt() ) );
+					return new UeSlot( UeValue.FromInt( arr.Count ), v =>
+					{
+						int length = v.AsInt();
+						f.Vm.ChargeWork( Math.Abs( Math.Clamp( length, 0, UeArray.MaxLength ) - arr.Count ) );
+						arr.Resize( length );
+					} );
 				};
 			}
 			case 0x39: // PrimitiveCast
@@ -621,7 +630,10 @@ internal sealed class UeScriptCompiler
 					var arrSlot = arrayExpr( f );
 					var arr = arrSlot.Value.AsArray;
 					if ( arr == null ) { arr = new UeArray(); arrSlot.Write( UeValue.FromArray( arr ) ); }
-					arr.Insert( indexExpr( f ).Value.AsInt(), countExpr( f ).Value.AsInt() );
+					int index = indexExpr( f ).Value.AsInt();
+					int count = countExpr( f ).Value.AsInt();
+					f.Vm.ChargeWork( arr.Count + Math.Clamp( count, 0, UeArray.MaxLength ) );
+					arr.Insert( index, count );
 					return new UeSlot( UeValue.Null );
 				};
 			}
@@ -633,7 +645,13 @@ internal sealed class UeScriptCompiler
 				return f =>
 				{
 					var arr = arrayExpr( f ).Value.AsArray;
-					arr?.Remove( indexExpr( f ).Value.AsInt(), countExpr( f ).Value.AsInt() );
+					if ( arr != null )
+					{
+						int index = indexExpr( f ).Value.AsInt();
+						int count = countExpr( f ).Value.AsInt();
+						f.Vm.ChargeWork( arr.Count );
+						arr.Remove( index, count );
+					}
 					return new UeSlot( UeValue.Null );
 				};
 			}

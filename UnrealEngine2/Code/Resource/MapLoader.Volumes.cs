@@ -191,6 +191,16 @@ public sealed partial class MapLoader
 				component.RangedZeds = p.GetBool( "bRangedZeds", zombie );
 				component.VolumeIsEnabled = p.GetBool( "bVolumeIsEnabled", true );
 				component.AllowPlainSightSpawns = p.GetBool( "bAllowPlainSightSpawns" );
+				component.SpawnDesirability = p.GetFloat( "SpawnDesirability", 3000f );
+				component.ZombieCountMulti = p.GetFloat( "ZombieCountMulti", 1f );
+				component.TouchDisableTime = p.GetFloat( "TouchDisableTime", 10f );
+				component.NoZAxisDistPenalty = p.GetBool( "bNoZAxisDistPenalty" );
+				component.OnlyAllowedZeds = volume.OnlyAllowedZeds;
+				component.DisallowedZeds = volume.DisallowedZeds;
+				component.DisabledWaveNums = volume.DisabledWaveNums;
+				component.HasGravity = p.Find( "Gravity" ) != null;
+				var gravity = p.GetVec3( "Gravity" );
+				component.Gravity = new Vector3( gravity.X, -gravity.Y, gravity.Z );
 				component.ObjectiveModeOnly = p.GetBool( "bObjectiveModeOnly" );
 				go.Tags.Add( volume.Role.Tag );
 

@@ -39,6 +39,7 @@ internal sealed class UnrealGameplayStates
 		float Dispatch( string hook, Dictionary<string,float> v, Func<string,string,float> host )
 		{
 			int transitions = 0;
+			bool inGlobalTick = false;
 			float Call( string action, string argument )
 			{
 				switch ( action )
@@ -72,7 +73,15 @@ internal sealed class UnrealGameplayStates
 						for ( ; state != null; state = state.Parent )
 							if ( state.Name.Equals( argument, StringComparison.OrdinalIgnoreCase ) ) return 1;
 						return 0;
-					case "global.tick": return globals.TryGetValue( "Tick", out var tick ) ? tick( v, Call ) : 0;
+					case "global.tick":
+						if ( inGlobalTick )
+						{
+							if ( v.TryAdd( "$scriptfault", 1 ) ) Log.Warning( "Recursive global Tick" );
+							return 0;
+						}
+						inGlobalTick = true;
+						try { return globals.TryGetValue( "Tick", out var tick ) ? tick( v, Call ) : 0; }
+						finally { inGlobalTick = false; }
 					default: return host( action, argument );
 				}
 			}

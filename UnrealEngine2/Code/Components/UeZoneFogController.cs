@@ -26,6 +26,10 @@ public sealed class UeZoneFogController : Component, Component.ExecuteInEditor
 	[Property] public List<UeFogBspNode> Nodes { get; set; } = new();
 	[Property] public List<UeFogZone> Zones { get; set; } = new();
 
+	CameraComponent _clearColorCamera;
+	Color _previousClearColor;
+	Color _appliedClearColor;
+
 	/// <summary>Descend the world BSP until a child is absent. Its side's zone is the leaf zone.</summary>
 	public int ZoneAt( Vector3 position )
 	{
@@ -46,20 +50,42 @@ public sealed class UeZoneFogController : Component, Component.ExecuteInEditor
 
 	void ApplyZoneAt( Vector3 position, CameraComponent camera )
 	{
-		if ( Fog == null ) return;
+		if ( Fog == null )
+		{
+			RestoreClearColor();
+			return;
+		}
 		int index = Nodes.Count > 0 ? ZoneAt( position ) : (Zones.FirstOrDefault()?.Index ?? 0);
 		var zone = Zones.FirstOrDefault( z => z.Index == index ) ?? Zones.FirstOrDefault( z => z.Index == 0 );
 		bool enabled = zone?.Enabled == true;
 		if ( Fog.FogEnabled != enabled )
 			Fog.FogEnabled = enabled;
-		if ( camera != null && zone?.ClearToFogColor == true )
-		{
-			if ( camera.BackgroundColor != zone.Color )
-				camera.BackgroundColor = zone.Color;
-		}
+		if ( camera != null )
+			UpdateClearColor( camera, zone );
 		if ( !enabled ) return;
 		if ( Fog.DistanceRange != zone.Range ) Fog.DistanceRange = zone.Range;
 		if ( Fog.Color != zone.Color ) Fog.Color = zone.Color;
+	}
+
+	void UpdateClearColor( CameraComponent camera, UeFogZone zone )
+	{
+		if ( _clearColorCamera != camera || zone?.ClearToFogColor != true )
+			RestoreClearColor();
+		if ( zone?.ClearToFogColor != true ) return;
+
+		if ( _clearColorCamera == null || camera.BackgroundColor != _appliedClearColor )
+			_previousClearColor = camera.BackgroundColor;
+		_clearColorCamera = camera;
+		_appliedClearColor = zone.Color;
+		if ( camera.BackgroundColor != _appliedClearColor )
+			camera.BackgroundColor = _appliedClearColor;
+	}
+
+	void RestoreClearColor()
+	{
+		if ( _clearColorCamera is { } camera && camera.BackgroundColor == _appliedClearColor )
+			camera.BackgroundColor = _previousClearColor;
+		_clearColorCamera = null;
 	}
 
 	void UpdateForCamera()
@@ -69,8 +95,12 @@ public sealed class UeZoneFogController : Component, Component.ExecuteInEditor
 			camera = Scene.GetAllComponents<CameraComponent>().FirstOrDefault( c => c.Active );
 		if ( camera != null )
 			ApplyZoneAt( WorldTransform.PointToLocal( camera.WorldPosition ), camera );
+		else
+			RestoreClearColor();
 	}
 
 	protected override void OnUpdate() => UpdateForCamera();
 	protected override void OnPreRender() => UpdateForCamera();
+	protected override void OnDisabled() => RestoreClearColor();
+	protected override void OnDestroy() => RestoreClearColor();
 }

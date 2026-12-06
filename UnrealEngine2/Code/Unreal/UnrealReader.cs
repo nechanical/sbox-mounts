@@ -21,6 +21,9 @@ public readonly record struct UPlane( float X, float Y, float Z, float W );
 /// </summary>
 public sealed class UnrealReader
 {
+	internal const int MaxBulkBytes = 256 * 1024 * 1024;
+	const int MaxSerializedStringBytes = 1024 * 1024;
+
 	readonly byte[] _data;
 	readonly int _start;
 	readonly int _end;
@@ -149,6 +152,7 @@ public sealed class UnrealReader
 	public byte[] ReadBytes( int count )
 	{
 		if ( count == 0 ) return Array.Empty<byte>();
+		if ( count > MaxBulkBytes ) throw new InvalidDataException( $"Byte buffer exceeds {MaxBulkBytes} bytes." );
 		EnsureRemaining( count );
 		var result = new byte[count];
 		System.Buffer.BlockCopy( _data, _pos, result, 0, count );
@@ -201,6 +205,8 @@ public sealed class UnrealReader
 	{
 		int len = ReadCompactIndex();
 		if ( len == 0 ) return string.Empty;
+		long byteCount = len < 0 ? -2L * len : len;
+		if ( byteCount > MaxSerializedStringBytes ) throw new InvalidDataException( $"String exceeds {MaxSerializedStringBytes} bytes." );
 
 		if ( len > 0 )
 		{
@@ -211,8 +217,6 @@ public sealed class UnrealReader
 		}
 		else
 		{
-			long byteCount = -2L * len;
-			if ( byteCount > int.MaxValue ) throw new InvalidDataException( $"Invalid Unicode string length: {len}." );
 			var span = ReadSpan( (int)byteCount );
 			var str = Encoding.Unicode.GetString( span );
 			int nullIdx = str.IndexOf( '\0' );

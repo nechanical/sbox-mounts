@@ -14,6 +14,14 @@ internal static class UeScriptNatives
 
 	static string CapString( string s ) => s.Length <= MaxStringLength ? s : throw new UeScriptException( "string size limit exceeded" );
 
+	static string Concat( UeScriptVm vm, string left, string right, bool spaced )
+	{
+		long length = (long)left.Length + right.Length + (spaced ? 1 : 0);
+		if ( length > MaxStringLength ) throw new UeScriptException( "string size limit exceeded" );
+		vm.ChargeWork( (int)length );
+		return spaced ? left + " " + right : left + right;
+	}
+
 	static UeSlot[] EvalArgs( UeFrame f, UeExpr[] exprs )
 	{
 		if ( exprs.Length == 0 ) return [];
@@ -73,8 +81,8 @@ internal static class UeScriptNatives
 		switch ( op )
 		{
 			// --- String operators & functions ---
-			case 112: return new( UeValue.FromString( CapString( A.AsString() + B.AsString() ) ) ); // $
-			case 168: return new( UeValue.FromString( CapString( A.AsString() + " " + B.AsString() ) ) ); // @
+			case 112: return new( UeValue.FromString( Concat( f.Vm, A.AsString(), B.AsString(), false ) ) ); // $
+			case 168: return new( UeValue.FromString( Concat( f.Vm, A.AsString(), B.AsString(), true ) ) ); // @
 			case 115: return new( UeValue.FromBool( string.CompareOrdinal( A.AsString(), B.AsString() ) < 0 ) );
 			case 116: return new( UeValue.FromBool( string.CompareOrdinal( A.AsString(), B.AsString() ) > 0 ) );
 			case 120: return new( UeValue.FromBool( string.CompareOrdinal( A.AsString(), B.AsString() ) <= 0 ) );
@@ -101,7 +109,17 @@ internal static class UeScriptNatives
 				string src = A.AsString(), match = B.AsString(), with = C.AsString();
 				if ( string.IsNullOrEmpty( match ) ) return new( UeValue.FromString( src ) );
 				bool cs = args.Length >= 4 && args[3].Value.AsBool();
-				return new( UeValue.FromString( CapString( src.Replace( match, with, cs ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase ) ) ) );
+				var comparison = cs ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
+				f.Vm.ChargeWork( src.Length );
+				long length = src.Length;
+				for ( int i = src.IndexOf( match, comparison ); i >= 0; i = src.IndexOf( match, i + match.Length, comparison ) )
+				{
+					length += with.Length - match.Length;
+					if ( with.Length > match.Length && length > MaxStringLength ) throw new UeScriptException( "string size limit exceeded" );
+				}
+				if ( length > MaxStringLength ) throw new UeScriptException( "string size limit exceeded" );
+				f.Vm.ChargeWork( (int)length );
+				return new( UeValue.FromString( src.Replace( match, with, comparison ) ) );
 			}
 			case 234: // Right(s, i)
 			{
@@ -122,8 +140,8 @@ internal static class UeScriptNatives
 				if ( args.Length > 3 ) args[3].Write( UeValue.FromString( src[(idx + div.Length)..] ) );
 				return new( UeValue.True );
 			}
-			case 322: return new( args[0].Write( UeValue.FromString( CapString( A.AsString() + B.AsString() ) ) ) ); // $=
-			case 323: return new( args[0].Write( UeValue.FromString( CapString( A.AsString() + " " + B.AsString() ) ) ) ); // @=
+			case 322: return new( args[0].Write( UeValue.FromString( Concat( f.Vm, A.AsString(), B.AsString(), false ) ) ) ); // $=
+			case 323: return new( args[0].Write( UeValue.FromString( Concat( f.Vm, A.AsString(), B.AsString(), true ) ) ) ); // @=
 			case 324: // -= (remove substring)
 			{
 				string sub = B.AsString();
@@ -499,7 +517,10 @@ internal static class UeScriptNatives
 				string propName = args.Length > 0 ? args[0].Value.AsString() : "";
 				string raw = args.Length > 1 ? args[1].Value.AsString() : "";
 				if ( target != null && !string.IsNullOrEmpty( propName ) )
-					target.SetField( propName, UeScriptPackageLoader.ParseConfigValue( raw, target.GetField( propName ) ) );
+				{
+					vm.ChargeWork( raw.Length + propName.Length );
+					target.SetField( CapString( propName ), UeScriptPackageLoader.ParseConfigValue( CapString( raw ), target.GetField( propName ) ) );
+				}
 				return true;
 			}
 
@@ -571,7 +592,10 @@ internal static class UeScriptNatives
 				// Static/Object Split(src, delim, out array)
 				string src = args.Length > 0 ? args[0].Value.AsString() : "";
 				string delim = args.Length > 1 ? args[1].Value.AsString() : "";
-				var parts = string.IsNullOrEmpty( delim ) ? [src] : src.Split( delim, StringSplitOptions.None );
+				vm.ChargeWork( src.Length );
+				var parts = string.IsNullOrEmpty( delim ) ? [src] : src.Split( delim, UeArray.MaxLength + 1, StringSplitOptions.None );
+				if ( parts.Length > UeArray.MaxLength ) throw new UeScriptException( "String split exceeds array limit" );
+				vm.ChargeWork( parts.Length );
 				var arr = new UeArray( () => UeValue.FromString( "" ) );
 				foreach ( var p in parts ) arr.Items.Add( UeValue.FromString( p ) );
 				if ( args.Length > 2 ) args[2].Write( UeValue.FromArray( arr ) );

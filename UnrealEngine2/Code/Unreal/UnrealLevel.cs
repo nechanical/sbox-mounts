@@ -176,6 +176,9 @@ public sealed class UnrealBrushVolume
 	public List<string> BlockedClasses { get; init; }
 	public List<string> ClosedOrWeldedDoors { get; init; } = new();
 	public List<string> WeldedOnlyDoors { get; init; } = new();
+	public List<string> OnlyAllowedZeds { get; init; } = new();
+	public List<string> DisallowedZeds { get; init; } = new();
+	public List<int> DisabledWaveNums { get; init; } = new();
 	public UVec3 PrePivot { get; init; }
 	public UVec3 MainScale { get; init; } = new( 1f, 1f, 1f );
 	public UVec3 PostScale { get; init; } = new( 1f, 1f, 1f );
@@ -1240,6 +1243,14 @@ public static class UnrealLevel
 			classes.Add( "KFMod.KFHumanPawn" );
 		}
 
+		List<string> ReadClassNames( string key )
+		{
+			if ( props.Find( key ) is not { } property ) return [];
+			var owner = property.SourcePackage ?? pkg;
+			return UnrealProperties.ReadObjectRefArray( property, GetPropertyReader( pkg, reader, property ) )
+				.Select( owner.ResolveRef ).Where( cls => !cls.IsNull )
+				.Select( cls => cls.PackageName + "." + cls.ObjectPath ).ToList();
+		}
 		var closed = new List<string>();
 		var welded = new List<string>();
 		if ( props.Find( "RoomDoorsList" ) is { } doorList )
@@ -1270,6 +1281,10 @@ public static class UnrealLevel
 			BlockedClasses = classes,
 			ClosedOrWeldedDoors = closed,
 			WeldedOnlyDoors = welded,
+			OnlyAllowedZeds = ReadClassNames( "OnlyAllowedZeds" ),
+			DisallowedZeds = ReadClassNames( "DisallowedZeds" ),
+			DisabledWaveNums = props.Find( "DisabledWaveNums" ) is { } waves
+				? UnrealProperties.ReadInt32Array( waves, GetPropertyReader( pkg, reader, waves ) ).ToList() : [],
 			PrePivot = props.GetVec3( "PrePivot" ),
 			MainScale = ExtractScale( props, "MainScale" ),
 			PostScale = ExtractScale( props, "PostScale" )

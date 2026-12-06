@@ -106,6 +106,11 @@ public sealed partial class UeMover
 		targetKey = Math.Clamp( targetKey, 0, KeyPositions.Count - 1 );
 		if ( !_moving && _currentKey == targetKey ) return;
 
+		// Retail InterpolateTo clamps each leg to 5 ms. Instant loop legs would
+		// otherwise start the next leg synchronously from Arrive.
+		if ( AutoDrive && IsConstantLoop )
+			duration = MathF.Max( duration, 0.005f );
+
 		_startOffset = LocalPosition - BasePosition;
 		_startAngles = _moving
 			? CurrentInterpolatedAngles()

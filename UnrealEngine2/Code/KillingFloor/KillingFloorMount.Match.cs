@@ -238,17 +238,22 @@ public sealed partial class KillingFloorMount
 		}
 
 		var elapsedInput = Read( "ElapsedSeconds" );
-		double elapsed = elapsedInput.Length > 0
-			? double.Parse( elapsedInput[0], CultureInfo.InvariantCulture ) : double.PositiveInfinity;
 		double nextTimer = double.PositiveInfinity;
-		foreach ( var actor in actors.Where( a => !a.Actor.Destroyed && a.Rule.HasTimer && a.Actor.TimerRate > 0f )
-			.OrderBy( a => a.Actor.TimerRate ) )
+		if ( elapsedInput.Length > 0 )
 		{
-			double when = actor.Actor.TimerRate;
-			if ( when > elapsed ) { nextTimer = Math.Min( nextTimer, when ); continue; }
-			actor.Actor.TimerRate = 0f;
-			actor.Actor.TimerRemaining = 0f;
-			vm.Call( actor.Actor, "Timer", [] );
+			nextTimer = vm.ReplayTimers( double.Parse( elapsedInput[0], CultureInfo.InvariantCulture ) );
+		}
+		else
+		{
+			// The menu and pickup previews run each installer's initial timer once.
+			foreach ( var actor in actors.Where( a => !a.Actor.Destroyed && a.Rule.HasTimer && a.Actor.TimerRate > 0f )
+				.OrderBy( a => a.Actor.TimerRate ) )
+			{
+				if ( actor.Actor.Destroyed || actor.Actor.TimerRate <= 0f ) continue;
+				actor.Actor.TimerRate = 0f;
+				actor.Actor.TimerRemaining = 0f;
+				vm.Call( actor.Actor, "Timer", [] );
+			}
 		}
 
 		// Retail survival resolves squad letters from the monster collection.
@@ -299,13 +304,24 @@ public sealed partial class KillingFloorMount
 			["PickupWeights"] = pickupWeights.Items.Select( p => p.AsInt().ToString( CultureInfo.InvariantCulture ) ).ToArray()
 		};
 
+		const int MaxSquadMembers = 800;
+		int remainingSquadCharacters = 4 * 1024 * 1024;
+		void AddMembers( List<string> members, string className, int count )
+		{
+			if ( count <= 0 || string.IsNullOrEmpty( className ) || className.Contains( ',' ) ) return;
+			int width = className.Length + 1;
+			count = Math.Min( count, Math.Min( MaxSquadMembers - members.Count, remainingSquadCharacters / width ) );
+			members.AddRange( Enumerable.Repeat( className, count ) );
+			remainingSquadCharacters -= width * count;
+		}
+
 		result["StandardSquads"] = (vm.Game.GetField( "StandardMonsterSquads" ).AsArray?.Items ?? []).Select( entry =>
 		{
 			string text = entry.AsString();
 			var members = new List<string>();
-			for ( int i = 1; i < text.Length; i += 2 )
+			for ( int i = 1; i < text.Length && members.Count < MaxSquadMembers && remainingSquadCharacters > 0; i += 2 )
 				if ( byId.TryGetValue( text[i].ToString(), out var cls ) && text[i - 1] is >= '1' and <= '9' )
-					members.AddRange( Enumerable.Repeat( cls, text[i - 1] - '0' ) );
+					AddMembers( members, cls, text[i - 1] - '0' );
 			return string.Join( ",", members );
 		} ).ToArray();
 
@@ -319,13 +335,8 @@ public sealed partial class KillingFloorMount
 				var types = wave.Get( "ZedClass" ).AsArray?.Items ?? [];
 				var counts = wave.Get( "NumZeds" ).AsArray?.Items ?? [];
 				var members = new List<string>();
-				for ( int i = 0; i < Math.Min( types.Count, counts.Count ); i++ )
-				{
-					string cls = types[i].AsString();
-					int count = counts[i].AsInt();
-					if ( !string.IsNullOrEmpty( cls ) && count > 0 )
-						members.AddRange( Enumerable.Repeat( cls, count ) );
-				}
+				for ( int i = 0; i < Math.Min( types.Count, counts.Count ) && members.Count < MaxSquadMembers && remainingSquadCharacters > 0; i++ )
+					AddMembers( members, types[i].AsString(), counts[i].AsInt() );
 				return string.Join( ",", members );
 			} ).ToArray();
 		}

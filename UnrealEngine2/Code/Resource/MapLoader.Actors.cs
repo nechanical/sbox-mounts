@@ -600,85 +600,107 @@ public sealed partial class MapLoader
 		bool hasMusicTrigger = false;
 		foreach ( var actor in actors )
 		{
-			var go = PlaceActor( actor, parent );
-			var kind = actor.Spec?.Kind;
-			switch ( kind )
+			GameObject go = null;
+			try
 			{
-				case UnrealActorKind.MusicTrigger:
-					AddMusic( go, actor, levelMusic );
-					hasMusicTrigger = true;
-					break;
-				case UnrealActorKind.Pickup:
-					var pickup = AddActor<UePickupSpawn>( go, actor );
-					pickup.ForceDefaultItems = actor.Properties.GetBool( "bForceDefault", true );
-					foreach ( var prop in actor.Properties.Where( p => p.ArrayIndex is >= 0 and < 11 ) )
-					{
-						if ( prop.Name == "PickupClasses" )
+				go = PlaceActor( actor, parent );
+				var kind = actor.Spec?.Kind;
+				switch ( kind )
+				{
+					case UnrealActorKind.MusicTrigger:
+						AddMusic( go, actor, levelMusic );
+						hasMusicTrigger = true;
+						break;
+					case UnrealActorKind.Pickup:
+						var pickup = AddActor<UePickupSpawn>( go, actor );
+						pickup.ForceDefaultItems = actor.Properties.GetBool( "bForceDefault", true );
+						foreach ( var prop in actor.Properties.Where( p => p.ArrayIndex is >= 0 and < 11 ) )
 						{
-							var type = (prop.SourcePackage ?? pkg).ResolveRef( prop.IntValue );
-							pickup.ItemClassOverrides.Add( prop.ArrayIndex + "=" + (type.IsNull ? "" : type.PackageName + "." + type.ObjectPath) );
+							if ( prop.Name == "PickupClasses" )
+							{
+								var type = (prop.SourcePackage ?? pkg).ResolveRef( prop.IntValue );
+								pickup.ItemClassOverrides.Add( prop.ArrayIndex + "=" + (type.IsNull ? "" : type.PackageName + "." + type.ObjectPath) );
+							}
+							else if ( prop.Name == "PickupWeight" ) pickup.ItemWeightOverrides.Add( prop.ArrayIndex + "=" + prop.IntValue );
 						}
-						else if ( prop.Name == "PickupWeight" ) pickup.ItemWeightOverrides.Add( prop.ArrayIndex + "=" + prop.IntValue );
-					}
-					if ( actor.SceneTag != null ) go.Tags.Add( actor.SceneTag );
-					break;
-				default:
-					var marker = AddActor<UeMapMarker>( go, actor );
-					if ( actor.Export != null && !string.IsNullOrEmpty( pkg.RelativePath )
-						&& actor.Spec?.ClassName is not ("ScriptedSequence" or "ScriptedTrigger" or "TriggeredCondition" or "PlayerStart") )
-					{
-						var clsRef = pkg.ResolveRef( actor.Export.ClassIndex );
-						if ( clsRef.LocalExport != null || actor.Spec?.ClassName is "Counter" or "Dispatcher" or "TimedTrigger" or "Trigger" )
+						if ( actor.SceneTag != null ) go.Tags.Add( actor.SceneTag );
+						break;
+					default:
+						var marker = AddActor<UeMapMarker>( go, actor );
+						if ( actor.Export != null && !string.IsNullOrEmpty( pkg.RelativePath )
+							&& actor.Spec?.ClassName is not ("ScriptedSequence" or "ScriptedTrigger" or "TriggeredCondition" or "PlayerStart") )
 						{
-							marker.ScriptSource = pkg.RelativePath;
-							marker.ScriptExport = actor.Export.Index + 1;
+							var clsRef = pkg.ResolveRef( actor.Export.ClassIndex );
+							if ( clsRef.LocalExport != null || actor.Spec?.ClassName is "Counter" or "Dispatcher" or "TimedTrigger" or "Trigger" )
+							{
+								marker.ScriptSource = pkg.RelativePath;
+								marker.ScriptExport = actor.Export.Index + 1;
+							}
 						}
-					}
-					marker.CollisionRadius = actor.CollisionRadius * UnrealMath.UnitScale;
-					marker.CollisionHeight = actor.CollisionHeight * UnrealMath.UnitScale;
-					if ( kind == UnrealActorKind.UseTrigger && marker.CollisionRadius > 0 && marker.CollisionHeight > 0 )
-					{
-						// UE cylinders stay vertical even on pitched/rolled directional triggers.
-						var body = go;
-						if ( actor.Rotation.Pitch != 0 || actor.Rotation.Roll != 0 )
-							body = new GameObject( true, "UseCylinder" ) { Parent = go, LocalPosition = Vector3.Zero, LocalRotation = go.LocalRotation.Inverse };
-						var cylinder = body.AddComponent<HullCollider>( false );
-						cylinder.Type = HullCollider.PrimitiveType.Cylinder;
-						cylinder.Radius = marker.CollisionRadius;
-						cylinder.Height = 2f * marker.CollisionHeight;
-						cylinder.Slices = 32;
-						cylinder.Static = true;
-						cylinder.IsTrigger = true;
-						cylinder.Enabled = actor.Properties.GetBool( "bCollideActors", true );
-					}
-					if ( actor.Spec?.ClassName is "ScriptedSequence" or "ScriptedTrigger" )
-					{
-						marker.PawnlessSequence = actor.Spec.ClassName == "ScriptedTrigger";
-						marker.SequenceActions = ReadSequenceActions( pkg, actor, targets );
-					}
-					if ( actor.Spec?.ClassName == "TriggeredCondition" )
-					{
-						marker.IsScriptCondition = true;
-						marker.ConditionInitiallyEnabled = actor.Properties.GetBool( "bEnabled" );
-						marker.ConditionToggles = actor.Properties.GetBool( "bToggled" );
-						marker.ConditionTriggerControlled = actor.Properties.GetBool( "bTriggerControlled" );
-					}
-					marker.ScriptPawnClass = actor.ScriptPawnClass;
-					marker.AIScriptTag = actor.Properties.GetString( "AIScriptTag" );
-					marker.Url = actor.Properties.GetString( "URL", "" );
-					marker.TargetTag = kind switch
-					{
-						UnrealActorKind.Teleporter => marker.Url,
-						UnrealActorKind.DirectionPointer => actor.Properties.GetString( "NextPointer",
-							string.IsNullOrEmpty( actor.Event ) ? actor.Tag : actor.Event ),
-						_ => actor.Event
-					};
-					if ( actor.SceneTag != null ) go.Tags.Add( actor.SceneTag );
-					break;
+						marker.CollisionRadius = actor.CollisionRadius * UnrealMath.UnitScale;
+						marker.CollisionHeight = actor.CollisionHeight * UnrealMath.UnitScale;
+						if ( kind == UnrealActorKind.UseTrigger && marker.CollisionRadius > 0 && marker.CollisionHeight > 0 )
+						{
+							// UE cylinders stay vertical even on pitched/rolled directional triggers.
+							var body = go;
+							if ( actor.Rotation.Pitch != 0 || actor.Rotation.Roll != 0 )
+								body = new GameObject( true, "UseCylinder" ) { Parent = go, LocalPosition = Vector3.Zero, LocalRotation = go.LocalRotation.Inverse };
+							var cylinder = body.AddComponent<HullCollider>( false );
+							cylinder.Type = HullCollider.PrimitiveType.Cylinder;
+							cylinder.Radius = marker.CollisionRadius;
+							cylinder.Height = 2f * marker.CollisionHeight;
+							cylinder.Slices = 32;
+							cylinder.Static = true;
+							cylinder.IsTrigger = true;
+							cylinder.Enabled = actor.Properties.GetBool( "bCollideActors", true );
+						}
+						if ( actor.Spec?.ClassName is "ScriptedSequence" or "ScriptedTrigger" )
+						{
+							marker.PawnlessSequence = actor.Spec.ClassName == "ScriptedTrigger";
+							marker.SequenceActions = ReadSequenceActions( pkg, actor, targets );
+						}
+						if ( actor.Spec?.ClassName == "TriggeredCondition" )
+						{
+							marker.IsScriptCondition = true;
+							marker.ConditionInitiallyEnabled = actor.Properties.GetBool( "bEnabled" );
+							marker.ConditionToggles = actor.Properties.GetBool( "bToggled" );
+							marker.ConditionTriggerControlled = actor.Properties.GetBool( "bTriggerControlled" );
+						}
+						marker.ScriptPawnClass = actor.ScriptPawnClass;
+						marker.AIScriptTag = actor.Properties.GetString( "AIScriptTag" );
+						marker.WaveSpawnPeriod = actor.Properties.GetFloat( "WaveSpawnPeriod", -1f );
+						marker.Url = actor.Properties.GetString( "URL", "" );
+						marker.TargetTag = kind switch
+						{
+							UnrealActorKind.Teleporter => marker.Url,
+							UnrealActorKind.DirectionPointer => actor.Properties.GetString( "NextPointer",
+								string.IsNullOrEmpty( actor.Event ) ? actor.Tag : actor.Event ),
+							_ => actor.Event
+						};
+						if ( actor.SceneTag != null ) go.Tags.Add( actor.SceneTag );
+						break;
+				}
+			}
+			catch ( Exception ex )
+			{
+				go?.Destroy();
+				Log.Warning( $"Skipping point actor {pkg.PackageName}.{actor.Name}: {ex.Message}" );
 			}
 		}
 		if ( !hasMusicTrigger && levelMusic != null )
-			AddMusic( PlaceActor( levelMusic, parent ), levelMusic, null );
+		{
+			GameObject go = null;
+			try
+			{
+				go = PlaceActor( levelMusic, parent );
+				AddMusic( go, levelMusic, null );
+			}
+			catch ( Exception ex )
+			{
+				go?.Destroy();
+				Log.Warning( $"Skipping level music for {_mapName}: {ex.Message}" );
+			}
+		}
 	}
 
 	void AddMusic( GameObject go, UnrealMapActor actor, UnrealMapActor levelMusic )

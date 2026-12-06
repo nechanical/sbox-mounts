@@ -37,6 +37,8 @@ public sealed class UnrealExport
 /// </summary>
 public sealed class UnrealPackage
 {
+	const int MaxSerializedNameBytes = 2048;
+
 	public const uint StandardSignature = 0x9E2A83C1;
 	public const uint TripwireSignature = 0x9E2A83C2;
 
@@ -151,7 +153,9 @@ public sealed class UnrealPackage
 		{
 			int len = ReadCompactIndex( br );
 			long byteCount = len < 0 ? -2L * len : len;
-			if ( byteCount > int.MaxValue || byteCount > namesEnd - stream.Position - sizeof(uint) )
+			if ( byteCount > MaxSerializedNameBytes )
+				throw new InvalidDataException( $"Name exceeds {MaxSerializedNameBytes} bytes in {PackageName}." );
+			if ( byteCount > namesEnd - stream.Position - sizeof(uint) )
 				throw new InvalidDataException( $"Name exceeds name table in {PackageName}." );
 			if ( len == 0 ) return string.Empty;
 			var bytes = br.ReadBytes( (int)byteCount );

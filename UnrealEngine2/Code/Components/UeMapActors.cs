@@ -99,6 +99,15 @@ public sealed class UeVolume : UeMapActor
 	[Property] public bool RangedZeds { get; set; }
 	[Property] public bool VolumeIsEnabled { get; set; }
 	[Property] public bool AllowPlainSightSpawns { get; set; }
+	[Property] public float SpawnDesirability { get; set; } = 3000f;
+	[Property] public float ZombieCountMulti { get; set; } = 1f;
+	[Property] public float TouchDisableTime { get; set; } = 10f;
+	[Property] public bool NoZAxisDistPenalty { get; set; }
+	[Property] public List<string> OnlyAllowedZeds { get; set; } = new();
+	[Property] public List<string> DisallowedZeds { get; set; } = new();
+	[Property] public List<int> DisabledWaveNums { get; set; } = new();
+	[Property] public bool HasGravity { get; set; }
+	[Property] public Vector3 Gravity { get; set; }
 	[Property] public bool ObjectiveModeOnly { get; set; }
 	[Property] public List<string> ClosedOrWeldedDoors { get; set; } = new();
 	[Property] public List<string> WeldedOnlyDoors { get; set; } = new();
@@ -113,6 +122,7 @@ public sealed class UePickupSpawn : UeMapActor
 
 public sealed class UeMapMarker : UeMapActor
 {
+	[Property] public float WaveSpawnPeriod { get; set; } = -1f;
 	[Property] public string ScriptSource { get; set; }
 	[Property] public int ScriptExport { get; set; }
 	[Property] public string SequenceActions { get; set; }
