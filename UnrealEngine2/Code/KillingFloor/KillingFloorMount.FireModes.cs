@@ -58,10 +58,21 @@ public sealed partial class KillingFloorMount
 		if ( !hitscan && !projectile )
 		{
 			if ( !RetailScripts.Contains( reference.PackageName ) || slot == 1 && classes[0].Class.ObjectName != "NoFire" ) {
-				unbound.Add( label + id + " (unsupported " + classes.FirstOrDefault( c => RetailScripts.Contains( c.Package.PackageName ) ).Class?.ObjectName + " family)" );
+				bool anyBound = false;
 				foreach ( var c in classes.TakeWhile( c => !RetailScripts.Contains( c.Package.PackageName ) ) )
 					foreach ( var fn in c.Package.Exports.Where( e => e.PackageIndex == c.Class.Index + 1 && e.ClassName == "Function" ) )
-						unbound.Add( prefix + "Fire." + fn.ObjectName + " (no host binding)" );
+					{
+						if ( IsBenignNonGameplayMethod( fn.ObjectName ) ) continue;
+						if ( TryCompileGenericVmHook( classes[0].Package, classes[0].Class, fn.ObjectName, out var err ) is { } vmHook )
+						{
+							compiled[prefix + "Fire." + fn.ObjectName] = vmHook;
+							anyBound = true;
+						}
+						else
+							unbound.Add( prefix + "Fire." + fn.ObjectName + " (" + (err ?? "no host binding") + ")" );
+					}
+				if ( !anyBound )
+					unbound.Add( label + id + " (unsupported " + classes.FirstOrDefault( c => RetailScripts.Contains( c.Package.PackageName ) ).Class?.ObjectName + " family)" );
 			}
 			return;
 		}

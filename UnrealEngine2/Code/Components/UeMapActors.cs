@@ -113,6 +113,8 @@ public sealed class UePickupSpawn : UeMapActor
 
 public sealed class UeMapMarker : UeMapActor
 {
+	[Property] public string ScriptSource { get; set; }
+	[Property] public int ScriptExport { get; set; }
 	[Property] public string SequenceActions { get; set; }
 	[Property] public bool PawnlessSequence { get; set; }
 	[Property] public string ScriptPawnClass { get; set; }

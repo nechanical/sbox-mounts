@@ -458,9 +458,72 @@ internal static class UeScriptNatives
 			}
 
 			case "broadcastmessage":
+			case "broadcast":
 			case "clientmessage":
 				result = vm.HostCallback( name, target, args );
 				return true;
+
+			case "addmutator":
+			{
+				string clsName = args.Length > 0 ? args[0].Value.AsString() : "";
+				if ( !string.IsNullOrEmpty( clsName ) )
+					vm.AddMutator( clsName );
+				return true;
+			}
+
+			case "replacewith":
+			{
+				var other = args.Length > 0 ? args[0].Value.AsObject : null;
+				string clsName = args.Length > 1 ? args[1].Value.AsString() : "";
+				result = UeValue.FromBool( vm.ReplaceActor( other, clsName ) );
+				return true;
+			}
+
+			case "getitemname":
+			{
+				string full = args.Length > 0 ? args[0].Value.AsString() : "";
+				int dot = full.LastIndexOf( '.' );
+				result = UeValue.FromString( dot >= 0 ? full[(dot + 1)..] : full );
+				return true;
+			}
+
+			case "getpropertytext":
+			{
+				string propName = args.Length > 0 ? args[0].Value.AsString() : "";
+				result = UeValue.FromString( target != null && !string.IsNullOrEmpty( propName ) ? target.GetField( propName ).AsString() : "" );
+				return true;
+			}
+
+			case "setpropertytext":
+			{
+				string propName = args.Length > 0 ? args[0].Value.AsString() : "";
+				string raw = args.Length > 1 ? args[1].Value.AsString() : "";
+				if ( target != null && !string.IsNullOrEmpty( propName ) )
+					target.SetField( propName, UeScriptPackageLoader.ParseConfigValue( raw, target.GetField( propName ) ) );
+				return true;
+			}
+
+			case "alwayskeep":
+			{
+				var next = target?.GetField( "NextMutator" ).AsObject;
+				result = next != null ? vm.Call( next, "AlwaysKeep", args ) : UeValue.False;
+				return true;
+			}
+
+			case "checkrelevance":
+			{
+				var other = args.Length > 0 ? args[0].Value.AsObject : null;
+				result = UeValue.FromBool( other != null && vm.RunCheckReplacement( other ) );
+				return true;
+			}
+
+			case "isrelevant":
+			{
+				var other = args.Length > 0 ? args[0].Value.AsObject : null;
+				bool keep = other != null && vm.RunCheckReplacement( other );
+				result = UeValue.FromBool( keep );
+				return true;
+			}
 
 			case "modifyplayer":
 			{
@@ -491,6 +554,15 @@ internal static class UeScriptNatives
 			case "checkifnearplayer":
 			case "getinstigator":
 			case "setwalking":
+			case "hurtradius":
+			case "healdamage":
+			case "clientplaysound":
+				result = vm.HostCallback( name, target, args );
+				return true;
+
+			case "setphysics":
+				if ( target != null && args.Length > 0 )
+					target.SetField( "Physics", UeValue.FromByte( args[0].Value.AsByte() ) );
 				result = vm.HostCallback( name, target, args );
 				return true;
 

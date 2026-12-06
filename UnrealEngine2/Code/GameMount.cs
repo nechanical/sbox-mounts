@@ -38,6 +38,8 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 	protected UnrealPackage ReadDependencyHeader( string path ) => ReadPackageHeader( path, Path.GetFileNameWithoutExtension( path ) );
 	protected IEnumerable<string> ScriptRegistries => _fileSystem.DirectoryExists( "System" )
 		? _fileSystem.FindFile( "System", "*.ucl", false ).Select( file => "System/" + Path.GetFileName( file ) ) : [];
+	protected IEnumerable<string> ScriptConfigFiles => _fileSystem.DirectoryExists( "System" )
+		? _fileSystem.FindFile( "System", "*.ini", false ).Select( file => "System/" + Path.GetFileName( file ) ) : [];
 	protected IEnumerable<string> ScriptPackagePaths => _packageFiles.Values.SelectMany( paths => paths )
 		.Where( path => path.EndsWith( ".u", StringComparison.OrdinalIgnoreCase ) );
 

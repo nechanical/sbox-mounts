@@ -118,6 +118,8 @@ public sealed partial class KillingFloorMount
 			_actionMembers.Clear();
 			_scriptMembers.Clear();
 			_weaponNotifyNames.Clear();
+			_cachedIniTexts = null;
+			_sharedVmLoader = null;
 			base.Shutdown();
 		}
 	}
@@ -437,13 +439,21 @@ public sealed partial class KillingFloorMount
 		foreach ( var (name, method) in methods )
 		{
 			if ( RetailScripts.Contains( method.Package.PackageName ) ) continue;
+			if ( IsBenignNonGameplayMethod( name ) ) continue;
 			string key = (fireMode ? "Fire." : "") + name;
 			string lower = name.ToLowerInvariant();
 			bool bound = controller && lower is ("possess" or "timer" or "tick" or "beginstate" or "endstate") || !fireMode && states.Count > 0 && lower == "tick" || (fireMode
 				? lower is "allowfire" or "getfirespeed" or "dotrace" : weapon
 				? lower is "startfire" or "weapontick" or "canzoomnow" or "allowreload"
 				: !controller && lower is ("rangedattack" or "canattack" or "canspeedadjust" or "hitcaninterruptaction"));
-			if ( !bound ) { unbound.Add( key ); continue; }
+			if ( !bound )
+			{
+				if ( TryCompileGenericVmHook( classes[0].Package, classes[0].Class, name, out _ ) is { } vmHook )
+					compiled[key] = vmHook;
+				else
+					unbound.Add( key );
+				continue;
+			}
 			try
 			{
 				var used = new HashSet<string>( StringComparer.OrdinalIgnoreCase );
@@ -454,7 +464,12 @@ public sealed partial class KillingFloorMount
 				helpers.UnionWith( used );
 			}
 			catch ( Exception e ) when ( e is InvalidDataException or EndOfStreamException )
-			{ unbound.Add( key + " (" + e.Message + ")" ); }
+			{
+				if ( TryCompileGenericVmHook( classes[0].Package, classes[0].Class, name, out _ ) is { } vmHook )
+					compiled[key] = vmHook;
+				else
+					unbound.Add( key + " (" + e.Message + ")" );
+			}
 		}
 
 		if ( notifyNames is { Count: > 0 } )
@@ -484,7 +499,12 @@ public sealed partial class KillingFloorMount
 					helpers.UnionWith( used );
 				}
 				catch ( Exception ex ) when ( ex is InvalidDataException or EndOfStreamException )
-				{ unbound.Add( key + " (" + ex.Message + ")" ); }
+				{
+					if ( TryCompileGenericVmHook( classes[0].Package, classes[0].Class, method.Function.ObjectName, out _ ) is { } vmHook )
+						compiled[key] = vmHook;
+					else
+						unbound.Add( key + " (" + ex.Message + ")" );
+				}
 			}
 		}
 
@@ -646,7 +666,12 @@ public sealed partial class KillingFloorMount
 					? state.Package.PackageName + "." + state.State.FullName : state.State.ObjectName );
 			}
 			catch ( Exception e ) when ( e is InvalidDataException or EndOfStreamException )
-			{ unbound.Add( "state " + name + " (" + e.Message + ")" ); }
+			{
+				if ( !fireMode && TryCompileGenericVmState( classes[0].Package, classes[0].Class, name, compiled, "State.", out _ ) )
+					loaded.Add( name );
+				else
+					unbound.Add( "state " + name + " (" + e.Message + ")" );
+			}
 		}
 		unbound.ExceptWith( helpers );
 		if ( !fireMode && loaded.Count == 0 && compiled.Remove( "Tick" ) ) unbound.Add( "Tick (no active state dispatcher)" );

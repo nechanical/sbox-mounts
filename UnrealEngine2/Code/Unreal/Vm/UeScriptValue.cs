@@ -411,6 +411,9 @@ public sealed class UeClass
 	/// <summary>Empty default value factories for declared properties (so uninitialized arrays/structs/vectors work).</summary>
 	public Dictionary<string, Func<UeValue>> PropertyTemplates { get; } = new( StringComparer.OrdinalIgnoreCase );
 
+	/// <summary>Inner element metadata for dynamic array properties (className + optional structName).</summary>
+	public Dictionary<string, (string ElementClass, string StructName)> ArrayElementTypes { get; } = new( StringComparer.OrdinalIgnoreCase );
+
 	/// <summary>Declared methods on this class (not inherited; lookup walks Super).</summary>
 	public Dictionary<string, UeFunction> Methods { get; } = new( StringComparer.OrdinalIgnoreCase );
 
@@ -501,6 +504,7 @@ public sealed class UeFunction
 	public UeParameter[] Parameters { get; internal set; } = [];
 	public Dictionary<string, Func<UeValue>> LocalTemplates { get; } = new( StringComparer.OrdinalIgnoreCase );
 
+	internal bool MetadataLoaded { get; set; }
 	internal UeCompiledBody Compiled { get; set; }
 	internal string CompileError { get; set; }
 	public Func<UeScriptVm, UeObject, UeSlot[], UeValue> NativeOverride { get; set; }
@@ -518,6 +522,7 @@ public sealed class UeState
 	public ulong IgnoreMask { get; internal set; } = ulong.MaxValue;
 	public Dictionary<string, UeFunction> Methods { get; } = new( StringComparer.OrdinalIgnoreCase );
 
+	internal bool MetadataLoaded { get; set; }
 	internal UeCompiledBody Compiled { get; set; }
 	internal string CompileError { get; set; }
 }

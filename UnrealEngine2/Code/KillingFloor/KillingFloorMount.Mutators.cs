@@ -77,7 +77,7 @@ public sealed partial class KillingFloorMount
 				if ( fn.ClassName == "Function" ) inheritedEvents.Add( fn.ObjectName );
 		}
 
-		var vmLoader = CreateVmLoader();
+		var vmLoader = GetSharedVmLoader();
 		var vmClass = vmLoader.LoadClass( pkg, cls );
 
 		var grants = new HashSet<string>( StringComparer.OrdinalIgnoreCase );

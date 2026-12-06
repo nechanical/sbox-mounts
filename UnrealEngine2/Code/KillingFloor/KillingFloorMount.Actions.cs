@@ -44,7 +44,7 @@ public sealed partial class KillingFloorMount
 		var cooked = pkg.ReadObjectHeader( pkg.CreateExportReader( placed ), placed );
 		var vm = new UeScriptVm( loader );
 		var actionObj = vm.CreateObject( actionCls, placed.ObjectName );
-		loader.ApplyUnrealProperties( actionObj.Fields, actionCls.PropertyTemplates, cooked, pkg );
+		loader.ApplyUnrealProperties( actionObj.Fields, actionCls.PropertyTemplates, cooked, pkg, actionCls.ArrayElementTypes );
 
 		// Snapshot initial fields so $init resets the action cleanly across rounds/restarts.
 		var initialFields = new Dictionary<string, UeValue>( StringComparer.OrdinalIgnoreCase );

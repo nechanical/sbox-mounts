@@ -71,6 +71,10 @@ public sealed class UeScriptVm
 		if ( cls != null && cls.IsA( "Actor" ) )
 		{
 			obj.SetField( "Level", UeValue.FromObject( Level ) );
+			if ( !obj.Fields.ContainsKey( "Role" ) )
+				obj.SetField( "Role", UeValue.FromByte( 4 ) ); // ROLE_Authority
+			if ( !obj.Fields.ContainsKey( "RemoteRole" ) )
+				obj.SetField( "RemoteRole", UeValue.FromByte( 2 ) ); // ROLE_SimulatedProxy
 			if ( !obj.Fields.ContainsKey( "Tag" ) )
 				obj.SetField( "Tag", UeValue.FromName( cls.ObjectName ) );
 		}
@@ -86,7 +90,10 @@ public sealed class UeScriptVm
 
 	public UeObject SpawnActor( UeClass cls, UeObject owner = null, string tag = null, NumVec3? location = null, UeRotator? rotation = null, bool runLifecycle = true )
 	{
-		if ( cls == null || cls.IsAbstract ) return null;
+		if ( cls == null ) return null;
+		if ( cls.SourceExport == null && Loader.FindClass( cls.QualifiedName ) is { SourceExport: not null } resolved )
+			cls = resolved;
+		if ( cls.IsAbstract ) return null;
 		var actor = CreateObject( cls );
 		actor.SetField( "Level", UeValue.FromObject( Level ) );
 		if ( owner != null ) actor.SetField( "Owner", UeValue.FromObject( owner ) );
@@ -134,7 +141,9 @@ public sealed class UeScriptVm
 	{
 		var mut = SpawnActor( cls, runLifecycle: false );
 		if ( mut == null ) return null;
-		if ( Mutators.Count > 0 )
+		if ( Mutators.Count == 0 )
+			Game.SetField( "BaseMutator", UeValue.FromObject( mut ) );
+		else
 			Mutators[^1].SetField( "NextMutator", UeValue.FromObject( mut ) );
 		Mutators.Add( mut );
 		if ( runLifecycle )
@@ -148,6 +157,27 @@ public sealed class UeScriptVm
 			}
 		}
 		return mut;
+	}
+
+	public bool ReplaceActor( UeObject other, string className )
+	{
+		if ( other == null || string.IsNullOrWhiteSpace( className ) ) return false;
+		var cls = Loader.FindClass( className );
+		if ( cls == null || cls.IsAbstract ) return false;
+		var owner = other.GetField( "Owner" ).AsObject;
+		string tag = other.GetField( "Tag" ).AsName();
+		var loc = other.GetField( "Location" ).AsVector();
+		var rot = other.GetField( "Rotation" ).AsRotator();
+		bool prevCheck = RunMutatorCheckReplacement;
+		RunMutatorCheckReplacement = false;
+		try
+		{
+			var replacement = SpawnActor( cls, owner, tag, loc, rot );
+			if ( replacement == null ) return false;
+			HostCallback( "ReplaceWith", other, [new UeSlot( UeValue.FromObject( replacement ) ), new UeSlot( UeValue.FromString( className ) )] );
+			return true;
+		}
+		finally { RunMutatorCheckReplacement = prevCheck; }
 	}
 
 	public bool RunCheckReplacement( UeObject other )
@@ -208,6 +238,46 @@ public sealed class UeScriptVm
 			if ( !res.IsNone ) current = res.AsInt();
 		}
 		return current;
+	}
+
+	public bool RunPreventDeath( UeObject killed, UeObject killer, UeClass damageType, NumVec3 hitLocation )
+	{
+		foreach ( var mut in Mutators.ToArray() )
+		{
+			if ( mut.Destroyed ) continue;
+			var res = Call( mut, "PreventDeath", [
+				new UeSlot( UeValue.FromObject( killed ) ),
+				new UeSlot( UeValue.FromObject( killer ) ),
+				new UeSlot( UeValue.FromClass( damageType ) ),
+				new UeSlot( UeValue.FromVector( hitLocation ) )
+			] );
+			if ( res.AsBool() ) return true;
+		}
+		return false;
+	}
+
+	public void RunTouch( UeObject actor, UeObject other )
+	{
+		if ( actor == null || actor.Destroyed ) return;
+		Call( actor, "Touch", [new UeSlot( UeValue.FromObject( other ) )] );
+	}
+
+	public void RunUnTouch( UeObject actor, UeObject other )
+	{
+		if ( actor == null || actor.Destroyed ) return;
+		Call( actor, "UnTouch", [new UeSlot( UeValue.FromObject( other ) )] );
+	}
+
+	public void RunTakeDamage( UeObject actor, int damage, UeObject instigatedBy, NumVec3 hitLocation, NumVec3 momentum, UeClass damageType )
+	{
+		if ( actor == null || actor.Destroyed ) return;
+		Call( actor, "TakeDamage", [
+			new UeSlot( UeValue.FromInt( damage ) ),
+			new UeSlot( UeValue.FromObject( instigatedBy ) ),
+			new UeSlot( UeValue.FromVector( hitLocation ) ),
+			new UeSlot( UeValue.FromVector( momentum ) ),
+			new UeSlot( UeValue.FromClass( damageType ) )
+		] );
 	}
 
 	public bool DestroyActor( UeObject actor )
@@ -395,6 +465,8 @@ public sealed class UeScriptVm
 
 			if ( fn.NativeOverride != null )
 				return fn.NativeOverride( this, target, args );
+
+			Loader.EnsureFunctionMetadata( fn );
 
 			if ( fn.IsNative )
 			{

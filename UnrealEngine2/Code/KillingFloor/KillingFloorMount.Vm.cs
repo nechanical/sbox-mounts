@@ -1,10 +1,13 @@
 using System;
 using System.Collections.Generic;
 using System.Globalization;
+using System.IO;
 using System.Linq;
+using System.Text;
 using NumVec3 = System.Numerics.Vector3;
 using UnrealEngine2.Unreal;
 using UnrealEngine2.Unreal.Vm;
+using ScriptFunction = System.Func<System.Collections.Generic.Dictionary<string,float>,System.Func<string,string,float>,float>;
 
 namespace UnrealEngine2;
 
@@ -19,8 +22,212 @@ public sealed partial class KillingFloorMount
 	public Func<int, Func<string, string, string[], string>, Func<string, string[], string>> WorkshopCreateScriptVm
 		=> CreateScriptVmSession;
 
-	UeScriptPackageLoader CreateVmLoader() => new( ( requester, reference, out owner, out export ) =>
-		TryResolveObject( requester, reference, ".u", out owner, out export, "Class" ) );
+	List<string> _cachedIniTexts;
+	UeScriptPackageLoader _sharedVmLoader;
+
+	static readonly HashSet<string> BenignNonGameplayMethods = new( StringComparer.OrdinalIgnoreCase )
+	{
+		// UT2004 bot AI rating boilerplate
+		"BestMode", "GetAIRating", "RecommendRangedAttack", "RecommendLongRangedAttack", "SuggestAttackStyle",
+		// Asset preloading & KF1 settings menu
+		"PreloadAssets", "UnloadAssets", "FillPlayInfo", "GetDescriptionText", "GetDisplayText",
+		// Client-only 2D/portal scope & cosmetic FX helpers
+		"SetZoomBlendColor", "RenderOverlays", "RenderTexture", "ShouldDrawPortal", "TexSize",
+		"AdjustIngameScope", "UpdateScopeMode", "pPitch", "pYaw", "pfov", "PreTravelCleanUp",
+		"FlashMuzzleFlash", "DrawMuzzleFlash", "InitEffects", "DestroyEffects", "ShakeView",
+		"PlayDyingSound", "StopBurnFX", "PlayTakeHit"
+	};
+
+	internal static bool IsBenignNonGameplayMethod( string name ) =>
+		!string.IsNullOrEmpty( name ) && BenignNonGameplayMethods.Contains( name );
+
+	UeScriptPackageLoader CreateVmLoader()
+	{
+		var loader = new UeScriptPackageLoader( ( requester, reference, out owner, out export ) =>
+			TryResolveObject( requester, reference, ".u", out owner, out export, "Class" ) );
+		if ( _cachedIniTexts == null )
+		{
+			var list = new List<string>();
+			foreach ( var iniPath in ScriptConfigFiles )
+			{
+				try
+				{
+					var bytes = ReadFileBytes( iniPath );
+					if ( bytes.Length is > 0 and <= 2 * 1024 * 1024 )
+						list.Add( Encoding.UTF8.GetString( bytes ) );
+				}
+				catch ( IOException ) { }
+			}
+			_cachedIniTexts = list;
+		}
+		foreach ( var text in _cachedIniTexts )
+			loader.LoadIniText( text );
+		return loader;
+	}
+
+	UeScriptPackageLoader GetSharedVmLoader() => _sharedVmLoader ??= CreateVmLoader();
+
+	/// <summary>
+	/// Generic UeScriptVm fallback adapter for any Weapon, FireMode, Projectile, Zed, or AnimNotify
+	/// method rejected by the narrower float-register interpreter.
+	/// </summary>
+	ScriptFunction TryCompileGenericVmHook( UnrealPackage ownerPkg, UnrealExport ownerCls, string methodName, out string error )
+	{
+		error = null;
+		try
+		{
+			var loader = GetSharedVmLoader();
+			var cls = loader.LoadClass( ownerPkg, ownerCls );
+			var fn = cls?.FindMethod( methodName );
+			if ( fn == null ) { error = "method not found in VM class"; return null; }
+			loader.EnsureFunctionMetadata( fn );
+			if ( fn.Export != null ) UeScriptCompiler.CompileFunction( fn );
+			return BuildGenericVmScriptFunction( ownerPkg, ownerCls, methodName );
+		}
+		catch ( Exception ex ) when ( ex is IOException or InvalidDataException or EndOfStreamException )
+		{
+			error = ex.Message;
+			return null;
+		}
+	}
+
+	/// <summary>
+	/// Generic UeScriptVm fallback adapter for any Weapon, Projectile, Zed, or Controller State
+	/// (including all state-scoped methods and inherited parent states).
+	/// </summary>
+	bool TryCompileGenericVmState( UnrealPackage ownerPkg, UnrealExport ownerCls, string stateName,
+		Dictionary<string, ScriptFunction> compiled, string keyPrefix, out string error )
+	{
+		error = null;
+		try
+		{
+			var loader = GetSharedVmLoader();
+			var cls = loader.LoadClass( ownerPkg, ownerCls );
+			var st = cls?.FindState( stateName );
+			if ( st == null ) { error = "state not found in VM class"; return false; }
+			if ( st.Export != null ) UeScriptCompiler.CompileState( st );
+			foreach ( var (mName, mFn) in st.Methods )
+			{
+				loader.EnsureFunctionMetadata( mFn );
+				if ( mFn.Export != null ) UeScriptCompiler.CompileFunction( mFn );
+				compiled[keyPrefix + stateName + "." + mName] = BuildGenericVmScriptFunction( ownerPkg, ownerCls, mName, stateName );
+			}
+			compiled[keyPrefix + stateName] = BuildGenericVmScriptFunction( ownerPkg, ownerCls, "$state", stateName );
+			return true;
+		}
+		catch ( Exception ex ) when ( ex is IOException or InvalidDataException or EndOfStreamException )
+		{
+			error = ex.Message;
+			return false;
+		}
+	}
+
+	ScriptFunction BuildGenericVmScriptFunction( UnrealPackage ownerPkg, UnrealExport ownerCls, string methodName, string stateName = null )
+	{
+		UeScriptVm vm = null;
+		UeObject instance = null;
+		UeObject instigator = null;
+		UeObject fireMode0 = null;
+		UeObject fireMode1 = null;
+
+		return (values, call) =>
+		{
+			if ( vm == null )
+			{
+				var loader = CreateVmLoader();
+				var cls = loader.LoadClass( ownerPkg, ownerCls );
+				vm = new UeScriptVm( loader );
+				instance = vm.CreateObject( cls, ownerCls.ObjectName );
+				instigator = vm.CreateObject( loader.FindClass( "KFMod.KFHumanPawn" ) ?? loader.FindClass( "Engine.Pawn" ), "Instigator" );
+				var fmCls = loader.EnsureSyntheticClass( "Engine", "WeaponFire", loader.FindClass( "Core.Object" ) );
+				fireMode0 = vm.CreateObject( fmCls, "FireMode0" );
+				fireMode1 = vm.CreateObject( fmCls, "FireMode1" );
+				var fmArr = new UeArray( () => UeValue.Null );
+				fmArr.Set( 0, UeValue.FromObject( fireMode0 ) );
+				fmArr.Set( 1, UeValue.FromObject( fireMode1 ) );
+				instance.SetField( "Instigator", UeValue.FromObject( instigator ) );
+				instance.SetField( "Pawn", UeValue.FromObject( instigator ) );
+				instance.SetField( "Owner", UeValue.FromObject( instigator ) );
+				instance.SetField( "Weapon", UeValue.FromObject( instance ) );
+				instance.SetField( "FireMode", UeValue.FromArray( fmArr ) );
+			}
+
+			// Sync incoming host float dictionary values into VM objects.
+			if ( values != null )
+			{
+				if ( values.TryGetValue( "level.timeseconds", out float t ) )
+					vm.Level.SetField( "TimeSeconds", UeValue.FromFloat( t ) );
+				if ( values.TryGetValue( "level.netmode", out float nm ) )
+					vm.Level.SetField( "NetMode", UeValue.FromInt( (int)nm ) );
+				foreach ( var (k, v) in values )
+				{
+					if ( k.Length == 0 || k[0] == '$' || k.Contains( '.' ) || k.Contains( '[' ) ) continue;
+					instance.SetField( k, UeValue.FromFloat( v ) );
+				}
+				if ( values.TryGetValue( "firemode[0].bisfiring", out float f0 ) )
+					fireMode0.SetField( "bIsFiring", UeValue.FromBool( f0 != 0f ) );
+				if ( values.TryGetValue( "firemode[1].bisfiring", out float f1 ) )
+					fireMode1.SetField( "bIsFiring", UeValue.FromBool( f1 != 0f ) );
+				if ( values.TryGetValue( "instigator.health", out float ih ) )
+					instigator.SetField( "Health", UeValue.FromInt( (int)ih ) );
+			}
+
+			vm.OnHostCall = (cbName, cbTarget, cbArgs) =>
+			{
+				if ( call == null ) return UeValue.Null;
+				string lower = cbName.ToLowerInvariant();
+				if ( lower == "ammoamount" && values != null )
+				{
+					int mode = cbArgs.Length > 0 ? cbArgs[0].Value.AsInt() : 0;
+					return UeValue.FromFloat( values.GetValueOrDefault( mode == 1 ? "$ammo1" : "$ammo0" ) );
+				}
+				if ( lower == "setbonescale" && values != null )
+				{
+					values["$boneslot"] = cbArgs.Length > 0 ? cbArgs[0].Value.AsFloat() : 0f;
+					values["$bonescale"] = cbArgs.Length > 1 ? cbArgs[1].Value.AsFloat() : 1f;
+					string bone = cbArgs.Length > 2 ? cbArgs[2].Value.AsName() : "";
+					return UeValue.FromFloat( call( "setbonescale", bone ) );
+				}
+				if ( lower == "settimer" && values != null )
+				{
+					values["$timerrate"] = cbArgs.Length > 0 ? cbArgs[0].Value.AsFloat() : 0f;
+					values["$timerloop"] = cbArgs.Length > 1 && cbArgs[1].Value.AsBool() ? 1f : 0f;
+					return UeValue.Null;
+				}
+				string firstArg = cbArgs.Length > 0 ? cbArgs[0].Value.AsString() : "";
+				return UeValue.FromFloat( call( lower, firstArg ) );
+			};
+
+			UeValue res;
+			if ( methodName == "$state" && !string.IsNullOrEmpty( stateName ) )
+			{
+				vm.GotoState( instance, stateName, "Begin" );
+				res = UeValue.One;
+			}
+			else
+			{
+				if ( !string.IsNullOrEmpty( stateName ) && !string.Equals( instance.StateName, stateName, StringComparison.OrdinalIgnoreCase ) )
+					instance.StateName = stateName;
+				var args = new List<UeSlot>();
+				if ( values != null && values.TryGetValue( "$argument", out float a0 ) )
+					args.Add( new UeSlot( UeValue.FromFloat( a0 ) ) );
+				if ( values != null && values.TryGetValue( "$argument1", out float a1 ) )
+					args.Add( new UeSlot( UeValue.FromFloat( a1 ) ) );
+				res = vm.Call( instance, methodName, args.ToArray() );
+			}
+
+			// Sync scalar fields written by script back to host dictionary.
+			if ( values != null )
+			{
+				foreach ( var (k, v) in instance.Fields )
+				{
+					if ( v.Kind is UeValueKind.Int or UeValueKind.Float or UeValueKind.Byte or UeValueKind.Bool )
+						values[k.ToLowerInvariant()] = v.Kind == UeValueKind.Bool ? (v.AsBool() ? 1f : 0f) : v.AsFloat();
+				}
+			}
+			return res.Kind == UeValueKind.Bool ? (res.AsBool() ? 1f : 0f) : res.AsFloat();
+		};
+	}
 
 	Func<string, string[], string> CreateScriptVmSession( int netMode, Func<string, string, string[], string> onHostEvent )
 	{
@@ -96,7 +303,7 @@ public sealed partial class KillingFloorMount
 					actor.Name = placed.ObjectName;
 					byName[actor.Name] = actor;
 					var cooked = pkg.ReadObjectHeader( pkg.CreateExportReader( placed ), placed );
-					loader.ApplyUnrealProperties( actor.Fields, cls.PropertyTemplates, cooked, pkg );
+					loader.ApplyUnrealProperties( actor.Fields, cls.PropertyTemplates, cooked, pkg, cls.ArrayElementTypes );
 					vm.Call( actor, "PreBeginPlay", [] );
 					if ( !actor.Destroyed ) vm.Call( actor, "PostBeginPlay", [] );
 					if ( !actor.Destroyed && cls.FindAutoState() is { } autoSt )
@@ -146,6 +353,31 @@ public sealed partial class KillingFloorMount
 					var dmgCls = loader.FindClass( Arg( 4 ) );
 					int result = vm.RunNetDamage( orig, dmg, injured, instigator, NumVec3.Zero, NumVec3.Zero, dmgCls );
 					return result.ToString( CultureInfo.InvariantCulture );
+				}
+				case "prevent_death":
+				{
+					var killed = GetOrCreatePawn( Arg( 0 ) );
+					var killer = GetOrCreatePawn( Arg( 1 ) );
+					var dmgCls = loader.FindClass( Arg( 2 ) );
+					return vm.RunPreventDeath( killed, killer, dmgCls, NumVec3.Zero ) ? "1" : "0";
+				}
+				case "touch":
+				{
+					if ( byName.TryGetValue( Arg( 0 ), out var actor ) )
+						vm.RunTouch( actor, GetOrCreatePawn( Arg( 1 ) ) );
+					return "ok";
+				}
+				case "untouch":
+				{
+					if ( byName.TryGetValue( Arg( 0 ), out var actor ) )
+						vm.RunUnTouch( actor, GetOrCreatePawn( Arg( 1 ) ) );
+					return "ok";
+				}
+				case "take_damage":
+				{
+					if ( byName.TryGetValue( Arg( 0 ), out var actor ) )
+						vm.RunTakeDamage( actor, IntArg( 1 ), GetOrCreatePawn( Arg( 2 ) ), NumVec3.Zero, NumVec3.Zero, loader.FindClass( Arg( 3 ) ) );
+					return "ok";
 				}
 				case "get_field":
 				{

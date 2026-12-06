@@ -66,28 +66,30 @@ public sealed partial class KillingFloorMount
 			foreach ( var child in children[cls.Index + 1].Where( e => e.ClassName is "Function" or "State" ) )
 			{
 				if ( !seen.Add( child.ObjectName ) ) continue;
+				if ( child.ClassName == "Function" && IsBenignNonGameplayMethod( child.ObjectName ) ) continue;
 				string key = "Projectile." + child.ObjectName;
+				if ( child.ClassName == "State" )
+				{
+					if ( TryCompileGenericVmState( chain[0].Package, chain[0].Class, child.ObjectName, hooks, "Projectile.", out var stErr ) )
+						continue;
+					missing.Add( prefix + key + " (" + (stErr ?? "state compile failed") + ")" );
+					runnable = false;
+					continue;
+				}
 				bool eventHook = child.ObjectName.ToLowerInvariant() is "processtouch" or "hitwall" or "explode";
-				if ( eventHook ) {
+				if ( eventHook )
+				{
 					try { hooks[key] = UnrealTraceProgram.DecodeProjectile( pkg, child, fields ); continue; }
-					catch ( Exception e ) when ( e is InvalidDataException or EndOfStreamException )
-					{ missing.Add( prefix + key + " (" + e.Message + ")" ); runnable = false; }
+					catch ( Exception ) { }
 				}
-				else {
-					missing.Add( prefix + key + " (" + child.ClassName + " has no projectile binding)" );
-					if ( child.ClassName == "State" ) {
-						foreach ( var fn in children[child.Index + 1].Where( e => e.ClassName == "Function" ) )
-						{
-							string detail = prefix + key + "." + fn.ObjectName;
-							try {
-								UnrealTraceProgram.DecodeProjectile( pkg, fn, fields );
-								missing.Add( detail + " (requires projectile state dispatch)" );
-							}
-							catch ( Exception e ) when ( e is InvalidDataException or EndOfStreamException ) { missing.Add( detail + " (" + e.Message + ")" ); }
-						}
-					}
-					if ( child.ClassName == "State" || child.ObjectName.ToLowerInvariant() is "touch" or "tick" or "timer" or "postbeginplay" or "postnetbeginplay" or "landed" ) runnable = false;
+				if ( TryCompileGenericVmHook( chain[0].Package, chain[0].Class, child.ObjectName, out var vmErr ) is { } vmHook )
+				{
+					hooks[key] = vmHook;
+					continue;
 				}
+				missing.Add( prefix + key + " (" + (vmErr ?? "unbound projectile method") + ")" );
+				if ( child.ObjectName.ToLowerInvariant() is "processtouch" or "hitwall" or "explode" or "touch" or "tick" or "timer" or "postbeginplay" or "postnetbeginplay" or "landed" )
+					runnable = false;
 			}
 		}
 		return runnable;
