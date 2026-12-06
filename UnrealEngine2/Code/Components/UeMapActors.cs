@@ -115,16 +115,11 @@ public sealed class UeVolume : UeMapActor
 
 public sealed class UePickupSpawn : UeMapActor
 {
-	[Property] public bool ForceDefaultItems { get; set; } = true;
-	[Property] public List<string> ItemClassOverrides { get; set; } = new();
-	[Property] public List<string> ItemWeightOverrides { get; set; } = new();
 }
 
 public sealed class UeMapMarker : UeMapActor
 {
 	[Property] public float WaveSpawnPeriod { get; set; } = -1f;
-	[Property] public string ScriptSource { get; set; }
-	[Property] public int ScriptExport { get; set; }
 	[Property] public string SequenceActions { get; set; }
 	[Property] public bool PawnlessSequence { get; set; }
 	[Property] public string ScriptPawnClass { get; set; }

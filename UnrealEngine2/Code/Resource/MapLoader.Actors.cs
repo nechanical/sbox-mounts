@@ -612,31 +612,11 @@ public sealed partial class MapLoader
 						hasMusicTrigger = true;
 						break;
 					case UnrealActorKind.Pickup:
-						var pickup = AddActor<UePickupSpawn>( go, actor );
-						pickup.ForceDefaultItems = actor.Properties.GetBool( "bForceDefault", true );
-						foreach ( var prop in actor.Properties.Where( p => p.ArrayIndex is >= 0 and < 11 ) )
-						{
-							if ( prop.Name == "PickupClasses" )
-							{
-								var type = (prop.SourcePackage ?? pkg).ResolveRef( prop.IntValue );
-								pickup.ItemClassOverrides.Add( prop.ArrayIndex + "=" + (type.IsNull ? "" : type.PackageName + "." + type.ObjectPath) );
-							}
-							else if ( prop.Name == "PickupWeight" ) pickup.ItemWeightOverrides.Add( prop.ArrayIndex + "=" + prop.IntValue );
-						}
+						AddActor<UePickupSpawn>( go, actor );
 						if ( actor.SceneTag != null ) go.Tags.Add( actor.SceneTag );
 						break;
 					default:
 						var marker = AddActor<UeMapMarker>( go, actor );
-						if ( actor.Export != null && !string.IsNullOrEmpty( pkg.RelativePath )
-							&& actor.Spec?.ClassName is not ("ScriptedSequence" or "ScriptedTrigger" or "TriggeredCondition" or "PlayerStart") )
-						{
-							var clsRef = pkg.ResolveRef( actor.Export.ClassIndex );
-							if ( clsRef.LocalExport != null || actor.Spec?.ClassName is "Counter" or "Dispatcher" or "TimedTrigger" or "Trigger" )
-							{
-								marker.ScriptSource = pkg.RelativePath;
-								marker.ScriptExport = actor.Export.Index + 1;
-							}
-						}
 						marker.CollisionRadius = actor.CollisionRadius * UnrealMath.UnitScale;
 						marker.CollisionHeight = actor.CollisionHeight * UnrealMath.UnitScale;
 						if ( kind == UnrealActorKind.UseTrigger && marker.CollisionRadius > 0 && marker.CollisionHeight > 0 )

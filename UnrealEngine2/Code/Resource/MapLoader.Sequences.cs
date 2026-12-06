@@ -26,7 +26,6 @@ public sealed partial class MapLoader
 				{
 					var inherited = InheritedBuiltIn( package, cls, props );
 					if ( inherited != null ) { item.Kind = inherited; item.ValidForTrigger = props.GetBool( "bValidForTrigger", true ); }
-					else { item.Source = package.RelativePath; item.Export = action.Index + 1; }
 				}
 				item.Tag = props.GetString( "ExternalEvent" ) ?? props.GetString( "Event" ) ?? props.GetString( "DestinationTag" )
 					?? props.GetString( "ViewTargetTag" ) ?? props.GetString( "TriggeredConditionTag" ) ?? props.GetString( "NextScriptTag" ) ?? "";
@@ -68,7 +67,7 @@ public sealed partial class MapLoader
 	}
 
 	// A data-only subclass can reuse a stock action, including its class defaults. As soon as a
-	// subclass changes executable behavior, resolve the entire action through its virtual methods.
+	// subclass changes executable behavior, leave the original action kind for the game to handle.
 	string InheritedBuiltIn( UnrealPackage owner, UnrealObjectRef type, List<UnrealProperty> placed )
 	{
 		var chain = new List<(UnrealPackage Package, UnrealExport Class)>();
@@ -78,7 +77,7 @@ public sealed partial class MapLoader
 			chain.Add( (owner, cls) );
 			if ( IsBuiltInAction( name ) )
 			{
-				foreach ( var (p, c) in chain ) placed.AddRange( UnrealActorClass.ReadDefaults( p, c, out _ ) );
+				foreach ( var (p, c) in chain ) placed.AddRange( UnrealActorClass.ReadDefaults( p, c ) );
 				return name;
 			}
 			if ( name == "gameplay.scriptedaction" || owner.Exports.Any( e => e.PackageIndex == cls.Index + 1 && e.ClassName == "Function"
@@ -97,8 +96,6 @@ public sealed partial class MapLoader
 
 	sealed class UeScriptAction
 	{
-		public string Source { get; set; }
-		public int Export { get; set; }
 		public bool? ValidForTrigger { get; set; }
 		public string Kind { get; set; } = "None";
 		public string Tag { get; set; }

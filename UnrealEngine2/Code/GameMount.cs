@@ -4,7 +4,7 @@ using UnrealEngine2.Unreal;
 namespace UnrealEngine2;
 
 /// <summary>
-/// Base mount for Unreal Engine 2 / 2.5 games (.utx, .uax, .usx, .ukx, .u, .rom, .ogg).
+/// Base mount for Unreal Engine 2 / 2.5 games (.utx, .uax, .usx, .ukx, .rom, .ogg).
 /// Indexes package headers at mount time and reads export byte ranges on demand so large packages
 /// are never pinned in memory.
 /// </summary>
@@ -34,14 +34,6 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 	public override long? SteamAppId => AppId;
 
 	BaseFileSystem _fileSystem;
-	protected IReadOnlyList<string> IndexedPaths( string name ) => _packageFiles.TryGetValue( name, out var paths ) ? paths : [];
-	protected UnrealPackage ReadDependencyHeader( string path ) => ReadPackageHeader( path, Path.GetFileNameWithoutExtension( path ) );
-	protected IEnumerable<string> ScriptRegistries => _fileSystem.DirectoryExists( "System" )
-		? _fileSystem.FindFile( "System", "*.ucl", false ).Select( file => "System/" + Path.GetFileName( file ) ) : [];
-	protected IEnumerable<string> ScriptConfigFiles => _fileSystem.DirectoryExists( "System" )
-		? _fileSystem.FindFile( "System", "*.ini", false ).Select( file => "System/" + Path.GetFileName( file ) ) : [];
-	protected IEnumerable<string> ScriptPackagePaths => _packageFiles.Values.SelectMany( paths => paths )
-		.Where( path => path.EndsWith( ".u", StringComparison.OrdinalIgnoreCase ) );
 
 	// PackageName (case-insensitive) -> relative file path(s) in _fileSystem
 	readonly Dictionary<string, List<string>> _packageFiles = new( StringComparer.OrdinalIgnoreCase );
@@ -196,27 +188,7 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			}
 		}
 
-		// 6. Embedded assets use the same paths after the primary packages claim their exports.
-		foreach ( var (relPath, pkg) in EnumeratePackages( "Animations", "*.ukx" )
-			.Concat( EnumeratePackages( "StaticMeshes", "*.usx" ) )
-			.Concat( EnumeratePackages( "System", "*.u" ) ) )
-		{
-			bool script = relPath.EndsWith( ".u", StringComparison.OrdinalIgnoreCase );
-			bool staticMeshes = relPath.EndsWith( ".usx", StringComparison.OrdinalIgnoreCase );
-			foreach ( var exp in pkg.Exports )
-			{
-				if ( exp.SerialSize <= 0 ) continue;
-				if ( IsSoundExportClass( exp.ClassName ) )
-					RegisterSounds( context, registered, relPath, pkg, exp, embedded: false );
-				else if ( !staticMeshes && exp.ClassName.Equals( "StaticMesh", StringComparison.OrdinalIgnoreCase ) )
-					RegisterStaticMesh( context, registered, relPath, pkg, exp );
-				else
-					RegisterMaterialExport( context, registered, relPath, pkg, exp );
-				if ( script ) RegisterSkeletalExport( context, registered, relPath, pkg, exp );
-			}
-		}
-
-		// 7. Maps (.rom) + hidden 3D skybox companion scenes + embedded map sounds
+		// 6. Maps (.rom) + hidden 3D skybox companion scenes + embedded map sounds
 		// Read each map's uncached header once at mount to capture its LevelSummary Title and embedded sounds.
 		var mapTitles = new Dictionary<string, string>( StringComparer.OrdinalIgnoreCase );
 		foreach ( var (relPath, pkg) in EnumeratePackages( "Maps", $"*{MapExtension}", cacheHeaders: false ) )
@@ -247,13 +219,11 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		}
 
 
-		OnPackagesIndexed();
 		lock ( _textureAliasLock ) _textureAliasesActive = true;
 		IsMounted = true;
 		return Task.CompletedTask;
 	}
 
-	protected virtual void OnPackagesIndexed() { }
 
 	void RegisterSkeletalExport( MountContext context, HashSet<string> registered, string relPath, UnrealPackage pkg, UnrealExport exp )
 	{
@@ -321,14 +291,6 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		}
 	}
 
-	internal UnrealPackage IndexedPackage( string path )
-	{
-		if ( string.IsNullOrEmpty( path ) ) return null;
-		var name = Path.GetFileNameWithoutExtension( path );
-		return _packageFiles.TryGetValue( name, out var paths ) && paths.Contains( path, StringComparer.OrdinalIgnoreCase )
-			? LoadPackageByPath( path, name ) : null;
-	}
-
 	void IndexPackageDirectory( string directory, string pattern )
 	{
 		if ( !_fileSystem.DirectoryExists( directory ) )
@@ -372,12 +334,11 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 		}
 	}
 
-	public byte[] ReadFileBytes( string relPath ) => ReadFileBytes( relPath, 512 * 1024 * 1024 );
-
-	protected byte[] ReadFileBytes( string relPath, int maxBytes )
+	public byte[] ReadFileBytes( string relPath )
 	{
 		using var stream = _fileSystem.OpenRead( relPath );
 		long length = stream.Length;
+		const int maxBytes = 512 * 1024 * 1024;
 		if ( length > maxBytes ) throw new InvalidDataException( $"{relPath} exceeds {maxBytes} bytes." );
 		var bytes = new byte[(int)length];
 		stream.ReadExactly( bytes );
@@ -968,29 +929,6 @@ public abstract class UnrealEngine2Mount : BaseGameMount
 			mountPath = $"mount://{Ident}/{p}.vtex";
 			return true;
 		}
-		return false;
-	}
-
-	public bool TryGetMaterialTextureMountPath( UnrealPackage contextPkg, UnrealObjectRef nodeRef, out string mountPath, int depth = 0 )
-	{
-		mountPath = null;
-		if ( nodeRef.IsNull || depth > 8 ) return false;
-
-		var owner = nodeRef.OwnerPackage ?? contextPkg;
-		if ( !TryResolveObject( owner, nodeRef, ".utx", out var pkg, out var exp, classPredicate: IsMaterialOrTextureClass ) )
-			return false;
-
-		if ( IsTextureClass( exp.ClassName ) )
-			return TryGetTextureMountPath( pkg.ResolveRef( exp.Index + 1 ), out mountPath );
-
-		var info = UnrealTexture.ReadMaterial( pkg, exp );
-		if ( !info.DiffuseRef.IsNull && TryGetMaterialTextureMountPath( pkg, info.DiffuseRef, out mountPath, depth + 1 ) )
-			return true;
-		if ( !info.SelfIlluminationRef.IsNull && TryGetMaterialTextureMountPath( pkg, info.SelfIlluminationRef, out mountPath, depth + 1 ) )
-			return true;
-		if ( !info.FallbackRef.IsNull && TryGetMaterialTextureMountPath( pkg, info.FallbackRef, out mountPath, depth + 1 ) )
-			return true;
-
 		return false;
 	}
 
